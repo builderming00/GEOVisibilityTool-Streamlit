@@ -315,13 +315,23 @@ with st.sidebar:
     aliases = st.text_input("品牌别名（逗号分隔）", key="aliases")
     n_queries = st.number_input("问句条数", min_value=1, max_value=30, value=5, key="n_queries")
 
-    # 抓取时间：只读展示，取自最近一次爬虫缓存；落盘日期标识也由此派生
-    _crawl_ts = str(load_json(CRAWL_CACHE, {}).get("ts", "")).strip()
+    # 抓取时间：本轮 RUN 的时间优先（会话状态），没有才读缓存；落盘日期也由此派生
+    _last_ts = str(st.session_state.get("last_run_ts", "")).strip()
+    _crawl_ts = _last_ts or str(load_json(CRAWL_CACHE, {}).get("ts", "")).strip()
     st.sidebar.write(f"抓取时间：{_crawl_ts or '尚未抓取'}")
     date_tag = _crawl_ts[:10].replace("-", "") if _crawl_ts else datetime.now().strftime("%Y%m%d")
 
     st.divider()
     st.subheader("运行")
+    _run_msg = st.session_state.get("run_message")
+    if _run_msg:
+        _kind, _text = _run_msg
+        if _kind == "error":
+            st.sidebar.error(_text)
+        elif _kind == "success":
+            st.sidebar.success(_text)
+        else:
+            st.sidebar.warning(_text)
     run_clicked = st.button("▶ RUN", type="primary", use_container_width=True, key="run_crawl")
     st.caption("点 RUN 才抓取搜索结果；不点就不跑。抓完自动显示。")
 
@@ -335,16 +345,17 @@ if run_clicked:
         })
         with st.spinner("正在抓取 Bing 搜索结果…"):
             new_cache = run_crawl_sync(brand.strip(), brand.strip(), 10, 20, aliases.strip())
-        st.session_state["last_run_ts"] = new_cache.get("ts", "")
         _new_ts = str(new_cache.get("ts", "")).strip()
+        st.session_state["last_run_ts"] = _new_ts
         if _new_ts:
             date_tag = _new_ts[:10].replace("-", "")  # 落盘文件名用本轮抓取日期
         if str(new_cache.get("status", "")).startswith("error"):
-            st.sidebar.error(new_cache["status"])
+            st.session_state["run_message"] = ("error", new_cache["status"])
         elif new_cache.get("items"):
-            st.sidebar.success(f"抓取完成：{len(new_cache['items'])} 条")
+            st.session_state["run_message"] = ("success", f"抓取完成：{len(new_cache['items'])} 条")
         else:
-            st.sidebar.warning("本轮没抓到结果，请稍后重试。")
+            st.session_state["run_message"] = ("warning", "本轮没抓到结果，请稍后重试。")
+        st.rerun()  # 重绘：让侧边栏抓取时间立刻显示本轮，不必手动刷新
 
 
 def current_profiles() -> list[dict]:
