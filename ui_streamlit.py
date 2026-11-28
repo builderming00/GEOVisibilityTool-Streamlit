@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 """GEOVisibilityTool · probe 本地封装 UI
 
-侧边栏 = 唯一配置区（品牌 / 别名 / 问句数 / 日期），全局共用。
-Tab 1 API 设置：填 Key / Base URL / 模型（仅会话内存，不写文件）。
-Tab 2 API 自动跑：调 chat completions，落盘后自动与爬虫结论做质检对比。
-Tab 3 搜索 / 爬虫自检（Bing）：后台 daemon 线程自动抓；未接入 API 叫「搜索」，
-        接入后叫「爬虫自检」；落盘时带上 API 自动跑产出的 quality_check。
+侧边栏 = 唯一配置区（品牌 / 别名 / 问句数 / 日期）+ RUN 按钮，全局共用。
+Tab 1 探测（搜索 / 自检）：爬虫只在点侧边栏 RUN 后才抓，daemon 线程后台抓取；
+        未接入 API 叫「搜索」，接入后叫「自检」；AI 回答落盘后自动与爬虫结论质检对比。
+Tab 2 API 设置：填 Key / Base URL / 模型（仅会话内存，不写文件）。
 
 人工粘贴回答、手工填判断字段属于脚本之外的检测动作，界面里不提供。
 
@@ -21,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -240,6 +240,20 @@ def start_background_crawl(brand: str, query: str, count: int, timeout: int, ali
     threading.Thread(target=worker, daemon=True, name="geo-crawler").start()
 
 
+def run_crawl_sync(brand: str, query: str, count: int, timeout: int, aliases: str = "") -> dict:
+    """点 RUN 用：起后台线程后同步等到缓存写完（最多 timeout+5 秒），返回最新缓存。"""
+    before = load_json(CRAWL_CACHE, {})
+    old_ts = before.get("ts", "")
+    start_background_crawl(brand, query, count, timeout, aliases)
+    deadline = time.time() + int(timeout) + 5
+    while time.time() < deadline:
+        time.sleep(0.3)
+        cache = load_json(CRAWL_CACHE, {})
+        if cache.get("ts") and cache.get("ts") != old_ts:
+            return cache
+    return load_json(CRAWL_CACHE, {})
+
+
 def crawler_summary(cache: dict, brand: str) -> dict:
     """把爬虫缓存压成一份可对比的结论。"""
     items = cache.get("items", [])
@@ -294,7 +308,7 @@ if not PROBE.exists():
     st.error(f"找不到 probe.py：{PROBE}。请把 skills/geo-probe/probe.py 复制到同目录。")
     st.stop()
 
-# 侧边栏：全局配置，品牌一变就触发后台爬虫
+# 侧边栏：全局配置 + RUN 按钮（不点就不抓）
 with st.sidebar:
     st.header("全局配置（只填一次）")
     brand = st.text_input("品牌名", key="brand")
@@ -302,27 +316,28 @@ with st.sidebar:
     n_queries = st.number_input("问句条数", min_value=1, max_value=30, value=5, key="n_queries")
     date_tag = st.text_input("日期标识", value=datetime.now().strftime("%Y%m%d"), key="date_tag")
 
-    global_key = (brand.strip(), aliases.strip(), int(n_queries))
-    if global_key != st.session_state.get("_global_key"):
-        st.session_state["_global_key"] = global_key
-        if brand.strip():
-            save_json(CRAWL_CONFIG, {
-                "brand": brand.strip(), "query": brand.strip(), "aliases": aliases.strip(),
-                "count": 10, "timeout": 20,
-            })
-            start_background_crawl(brand.strip(), brand.strip(), 10, 20, aliases.strip())
-            st.session_state["_bg_crawl_started"] = True
+    st.divider()
+    st.subheader("运行")
+    run_clicked = st.button("▶ RUN", type="primary", use_container_width=True, key="run_crawl")
+    st.caption("点 RUN 才抓取搜索结果；不点就不跑。抓完自动显示。")
 
-# 页面启动：按持久配置自动起爬虫
-if not st.session_state.get("_bg_crawl_started"):
-    _cfg = load_json(CRAWL_CONFIG, {})
-    if str(_cfg.get("brand", "")).strip():
-        st.session_state["_bg_crawl_started"] = True
-        start_background_crawl(
-            str(_cfg.get("brand", "")).strip(), str(_cfg.get("query", "")).strip(),
-            int(_cfg.get("count", 10)), int(_cfg.get("timeout", 20)),
-            str(_cfg.get("aliases", "")).strip(),
-        )
+if run_clicked:
+    if not brand.strip():
+        st.sidebar.error("请先在侧边栏填品牌名。")
+    else:
+        save_json(CRAWL_CONFIG, {
+            "brand": brand.strip(), "query": brand.strip(), "aliases": aliases.strip(),
+            "count": 10, "timeout": 20,
+        })
+        with st.spinner("正在抓取 Bing 搜索结果…"):
+            new_cache = run_crawl_sync(brand.strip(), brand.strip(), 10, 20, aliases.strip())
+        st.session_state["last_run_ts"] = new_cache.get("ts", "")
+        if str(new_cache.get("status", "")).startswith("error"):
+            st.sidebar.error(new_cache["status"])
+        elif new_cache.get("items"):
+            st.sidebar.success(f"抓取完成：{len(new_cache['items'])} 条")
+        else:
+            st.sidebar.warning("本轮没抓到结果，请稍后重试。")
 
 
 def current_profiles() -> list[dict]:
@@ -401,7 +416,7 @@ with probe_tab:
     if cache.get("status", "").startswith("error"):
         st.error(cache["status"])
     elif not items:
-        st.info("后台线程还没写入结果；在侧边栏填品牌名即可自动抓取。")
+        st.info("还没有搜索结果；填好侧边栏品牌名后点「▶ RUN」开始抓取。")
     else:
         rows = []
         for it in items:
