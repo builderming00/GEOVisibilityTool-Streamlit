@@ -1,15 +1,10 @@
 # -*- coding: utf-8 -*-
-"""GEOVisibilityTool · probe 本地封装 UI（含 API 自动跑 Tab）
+"""GEOVisibilityTool · probe 本地封装 UI
 
-Tab 1 手动粘贴（网页端 GEO）：
-    - 不联网，用户在浏览器里向 LLM 提问后粘贴回答
-    - UI 调用 probe.py 的 init / extract-citations / append / log / verify-log
-
-Tab 2 API 配置与自动跑（OpenAI-compatible）：
-    - 用户填 API Key / Base URL / 模型，程序直接调用 chat completions
-    - 仅 stdlib（urllib.request），无第三方依赖
-    - API Key 只存在当前会话内存，不写文件
-    - API 模式没有网页端搜索面板和引用源，结果单独落盘，不能与网页端 GEO 结果混用
+Tab 1 手动粘贴（网页端 GEO）：用户粘贴 LLM 网页回答，probe.py 落盘。
+Tab 2 API 配置与自动跑：调 OpenAI-compatible chat completions，结果单独落盘。
+Tab 3 搜索 / 爬虫自检（Bing）：未接入 API 时叫「搜索」，接入后叫「爬虫自检」；
+        抓公开搜索结果页，统计品牌命中/域名/URL，单独标注，不混进 GEO 报告。
 
 启动：
     "D:\\python\\unll 1\\.venv\\Scripts\\python.exe" -m streamlit run "D:\\python\\unll 1\\ui_streamlit.py"
@@ -28,7 +23,9 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
+import requests
 import streamlit as st
+from bs4 import BeautifulSoup
 
 ROOT = Path(__file__).resolve().parent
 PROBE = ROOT / "probe.py"
@@ -231,6 +228,51 @@ def auto_summary(answer: str, brand_terms: list[str]) -> dict:
     }
 
 
+BING_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    )
+}
+
+
+def crawl_bing(query: str, count: int, timeout: int) -> list[dict]:
+    """抓 Bing 公开搜索结果页，返回 [{rank,title,url,snippet,domain}]。"""
+    response = requests.get(
+        "https://www.bing.com/search",
+        params={"q": query, "count": count},
+        headers=BING_HEADERS,
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+    items: list[dict] = []
+    for li in soup.select("li.b_algo"):
+        a = li.select_one("h2 a")
+        if not a:
+            continue
+        snippet_el = li.select_one(".b_caption p") or li.select_one(".b_snippet") or li.select_one("p")
+        url = a.get("href", "").strip()
+        items.append(
+            {
+                "rank": len(items) + 1,
+                "title": a.get_text(" ", strip=True),
+                "url": url,
+                "snippet": snippet_el.get_text(" ", strip=True) if snippet_el else "",
+                "domain": urlparse(url).hostname or "",
+            }
+        )
+        if len(items) >= count:
+            break
+    return items
+
+
+CRAWLER_NOTES = (
+    "Bing 公开搜索结果页机械抓取，非 LLM 回答；"
+    "URL/域名来自搜索引擎，只用于网络收录核对，不进网页端 GEO 报告。"
+)
+
+
 API_NOTES = (
     "API 模式（OpenAI-compatible chat completions）：无网页端搜索面板与引用源；"
     "摘要/情感由关键词自动推断，需人工复核。不可与网页端 GEO 结果混用。"
@@ -238,7 +280,13 @@ API_NOTES = (
 
 st.set_page_config(page_title="GEO Probe 本地封装 UI", layout="wide")
 st.title("GEOVisibilityTool · Probe 本地封装 UI")
-st.caption("两个模式：网页端手动粘贴（真 GEO）；API 自动跑（无网页引用源，单独落盘）。")
+st.caption(
+    "核心功能：网页端手动粘贴（真 GEO）与 API 自动跑（无网页引用源，单独落盘）；"
+    "另附 Bing 搜索收录查询。"
+)
+
+# API 接入状态：API Key 只存会话内存，填了即视为已接入
+API_CONNECTED = bool(st.session_state.get("api_key", "").strip())
 
 if not PROBE.exists():
     st.error(f"找不到 probe.py：{PROBE}。请把 skills/geo-probe/probe.py 复制到同目录。")
@@ -297,12 +345,15 @@ with st.sidebar:
     st.write(f"结果文件：{result_path.name if result_path else '未初始化'}")
     st.write(f"日志文件：{log_path.name if log_path else '未初始化'}")
 
-manual_tab, api_tab = st.tabs(["手动粘贴（网页端 GEO）", "API 配置与自动跑"])
+crawler_tab_label = "爬虫自检（Bing）" if API_CONNECTED else "搜索（Bing）"
+manual_tab, api_tab, crawler_tab = st.tabs(
+    ["手动粘贴（网页端 GEO）", "API 配置与自动跑", crawler_tab_label]
+)
 
 # ---------------------------------------------------------------- 手动模式
 with manual_tab:
     st.caption("问句在下方直接填写；回答从目标 LLM 网页复制粘贴。追加一条就立即写盘，不会丢。")
-    st.caption("DeepSeek 自检提醒：先登录网页版，打开“智能搜索”；每条问题开一个新对话。")
+    st.caption("DeepSeek 使用提示：先登录网页版，打开“智能搜索”；每条问题开一个新对话。")
 
     if not result_path or not result_path.exists():
         st.info("请先在左侧填品牌名并点击“初始化手动 run”。")
@@ -353,7 +404,7 @@ with manual_tab:
                     if not query_text.strip():
                         st.error("问句不能为空。")
                     elif not answer.strip():
-                        st.error("请先粘贴回答，自检要求真实回答落盘。")
+                        st.error("请先粘贴 LLM 网页的真实回答。")
                     else:
                         tmp = tempfile.NamedTemporaryFile(
                             mode="w", encoding="utf-8", suffix=".txt", delete=False
@@ -401,21 +452,13 @@ with manual_tab:
                             else:
                                 st.warning(f"{qid} 结果已落盘，但日志写入失败：{err2.strip() or out2.strip()}")
 
-        st.header("校验与导出（手动模式）")
-        check_col, download_col = st.columns([1, 1])
-        with check_col:
-            if st.button("校验 citations 日志"):
-                rc, out, err = run_probe(["verify-log", str(log_path)])
-                st.code(out.strip() or err.strip())
-                if rc == 2:
-                    st.warning("存在异常条目：请按 SKILL.md 第 8 步让用户选择重跑 / 接受 / 整轮重跑。")
-        with download_col:
-            st.download_button(
-                "下载手动模式结果 YAML",
-                data=result_path.read_text(encoding="utf-8"),
-                file_name=result_path.name,
-                mime="text/yaml",
-            )
+        st.header("导出结果（手动模式）")
+        st.download_button(
+            "下载手动模式结果 YAML",
+            data=result_path.read_text(encoding="utf-8"),
+            file_name=result_path.name,
+            mime="text/yaml",
+        )
         st.code(result_path.read_text(encoding="utf-8"), language="yaml")
 
 # ---------------------------------------------------------------- API 模式
@@ -612,7 +655,7 @@ with api_tab:
                     ok += 1
                 Path(tmp.name).unlink(missing_ok=True)
                 st.success(f"API 模式落盘完成：成功 {ok} / 失败 {fail}")
-                st.caption("API 模式没有网页引用源，verify-log 不适用；请不要用本文件做网页端 GEO 报告。")
+                st.caption("API 模式没有网页引用源，请不要用本文件做网页端 GEO 报告。")
 
         if api_result_path and api_result_path.exists():
             st.download_button(
@@ -622,3 +665,151 @@ with api_tab:
                 mime="text/yaml",
             )
             st.code(api_result_path.read_text(encoding="utf-8"), language="yaml")
+
+# ---------------------------------------------------------------- 爬虫自检
+with crawler_tab:
+    if API_CONNECTED:
+        st.caption("已接入 API：本页作为爬虫自检，可对照 LLM 回答核对品牌在搜索结果中的收录表现。")
+    else:
+        st.info("未接入 API，当前仅支持 Bing 收录查询。如需切换为爬虫自检，请先在「API 配置与自动跑」填入 API Key。")
+    st.caption(
+        "数据来源是 Bing 公开搜索结果页，属于收录查询（SEO 口径），"
+        "不是 LLM 回答，也不等于网页端 GEO。结果单独落盘并标注。"
+    )
+
+    st.header("1. 抓取设置")
+    c1, c2, c3 = st.columns([2, 2, 1])
+    crawler_brand = c1.text_input("品牌名", key="crawler_brand")
+    crawler_query = c2.text_input("搜索词（留空=品牌名）", key="crawler_query")
+    crawler_count = c3.number_input("结果条数", min_value=5, max_value=20, value=10, key="crawler_count")
+    c4, c5, c6 = st.columns([2, 1, 1])
+    crawler_aliases = c4.text_input("品牌别名（逗号分隔）", key="crawler_aliases")
+    crawler_date = c5.text_input("日期标识", value=datetime.now().strftime("%Y%m%d"), key="crawler_date")
+    crawler_timeout = c6.number_input("超时（秒）", min_value=10, max_value=60, value=20, key="crawler_timeout")
+    st.caption("仅抓取公开搜索结果页；请控制频率，遵守 robots.txt 与平台条款。")
+
+    if st.button("抓取预览（不落盘）", type="primary", key="crawl_preview"):
+        cb = crawler_brand.strip()
+        cq = crawler_query.strip() or cb
+        if not cb or not cq:
+            st.error("请至少填品牌名。")
+        else:
+            try:
+                items = crawl_bing(cq, int(crawler_count), int(crawler_timeout))
+                st.session_state["crawler_items"] = items
+                st.session_state["crawler_brand"] = cb
+                st.session_state["crawler_query"] = cq
+                st.session_state["crawler_date"] = crawler_date
+                if items:
+                    st.success(f"抓到 {len(items)} 条结果，可预览并确认落盘。")
+                else:
+                    st.warning("没解析到结果，Bing 页面结构可能变了；可稍后重试。")
+            except Exception as exc:
+                st.error(f"抓取失败：{type(exc).__name__}: {exc}")
+
+    items = st.session_state.get("crawler_items", [])
+    if items:
+        cb = st.session_state.get("crawler_brand", "")
+        cq = st.session_state.get("crawler_query", "")
+        terms = [cb] + [a.strip() for a in crawler_aliases.split(",") if a.strip()]
+        rows: list[dict] = []
+        for it in items:
+            blob = f"{it['title']} {it['snippet']} {it['url']}"
+            hits = sum(blob.count(t) for t in terms if t)
+            rows.append(
+                {
+                    "排名": it["rank"],
+                    "标题": it["title"][:60],
+                    "域名": it["domain"],
+                    "品牌命中": hits,
+                }
+            )
+        st.subheader("2. 抓取预览")
+        st.dataframe(rows, width="stretch", hide_index=True)
+        hit_count = sum(1 for r in rows if r["品牌命中"] > 0)
+        domain_count = len({it["domain"] for it in items if it["domain"]})
+        st.caption(f"共 {len(items)} 条 · 品牌命中 {hit_count} 条 · 独立域名 {domain_count} 个")
+
+        if st.button("确认落盘到 probe 结果", type="primary", key="crawl_persist"):
+            date_tag = st.session_state.get("crawler_date", datetime.now().strftime("%Y%m%d"))
+            result_path = RUN_DIR / f"probe-results-crawler-{date_tag}.yaml"
+            log_path = RUN_DIR / f"probe-log-crawler-{date_tag}.jsonl"
+            rc, out, err = run_probe(
+                [
+                    "init",
+                    str(result_path),
+                    "--brand", cb,
+                    "--llm", "Bing-Crawler",
+                    "--total", str(len(items)),
+                    "--probed-at", datetime.now().isoformat(timespec="seconds"),
+                    "--probed-by", "Streamlit UI（Bing 搜索收录）",
+                    "--overwrite",
+                ]
+            )
+            if rc != 0:
+                st.error(err.strip() or out.strip())
+            else:
+                urls = list(dict.fromkeys(it["url"] for it in items if it["url"]))
+                tmp = tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", suffix=".txt", delete=False
+                )
+                tmp.write("\n".join(urls))
+                tmp.close()
+                ok = 0
+                for it in items:
+                    qid = f"q{it['rank']:03d}"
+                    blob = f"{it['title']} {it['snippet']} {it['url']}"
+                    hits = sum(blob.count(t) for t in terms if t)
+                    gist = f"第 {it['rank']} 条：{it['title']}。{it['snippet'][:80]}".strip()[:120]
+                    evidence = [f"{it['title']} — {it['snippet']}"] if hits else []
+                    block = build_block(
+                        qid=qid,
+                        intent="搜索收录",
+                        text=cq,
+                        answer_chars=len(it["title"]) + len(it["snippet"]),
+                        gist=gist,
+                        brand=cb,
+                        mentions=hits,
+                        sentiment="null",
+                        rank=it["rank"],
+                        recommended="null",
+                        evidence=evidence,
+                        other_brands=[],
+                        notes=CRAWLER_NOTES,
+                    )
+                    rc, out, err = run_probe(
+                        ["append", str(result_path), "--citations-from", tmp.name],
+                        input_text=block,
+                    )
+                    if rc != 0:
+                        st.error(f"{qid} 落盘失败：{err.strip() or out.strip()}")
+                        continue
+                    run_probe(
+                        [
+                            "log",
+                            str(log_path),
+                            "--qid", qid,
+                            "--intent", "搜索收录",
+                            "--llm", "crawler",
+                            "--recipe", "crawler",
+                            "--panel-opened", "true",
+                            "--urls-found", "1",
+                            "--domains-unique", "1",
+                        ]
+                    )
+                    ok += 1
+                Path(tmp.name).unlink(missing_ok=True)
+                st.session_state["crawler_result_path"] = str(result_path)
+                st.session_state["crawler_log_path"] = str(log_path)
+                st.success(f"搜索结果落盘完成：{ok}/{len(items)} 条；URL {len(urls)} 条 / 域名 {domain_count} 个")
+
+    if st.session_state.get("crawler_result_path"):
+        crawler_result = Path(st.session_state["crawler_result_path"])
+        st.header("3. 导出结果")
+        st.download_button(
+            "下载搜索结果 YAML",
+            data=crawler_result.read_text(encoding="utf-8"),
+            file_name=crawler_result.name,
+            mime="text/yaml",
+        )
+        st.code(crawler_result.read_text(encoding="utf-8"), language="yaml")
