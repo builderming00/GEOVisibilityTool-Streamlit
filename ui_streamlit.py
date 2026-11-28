@@ -314,7 +314,11 @@ with st.sidebar:
     brand = st.text_input("品牌名", key="brand")
     aliases = st.text_input("品牌别名（逗号分隔）", key="aliases")
     n_queries = st.number_input("问句条数", min_value=1, max_value=30, value=5, key="n_queries")
-    date_tag = st.text_input("日期标识", value=datetime.now().strftime("%Y%m%d"), key="date_tag")
+
+    # 抓取时间：只读展示，取自最近一次爬虫缓存；落盘日期标识也由此派生
+    _crawl_ts = str(load_json(CRAWL_CACHE, {}).get("ts", "")).strip()
+    st.sidebar.write(f"抓取时间：{_crawl_ts or '尚未抓取'}")
+    date_tag = _crawl_ts[:10].replace("-", "") if _crawl_ts else datetime.now().strftime("%Y%m%d")
 
     st.divider()
     st.subheader("运行")
@@ -332,6 +336,9 @@ if run_clicked:
         with st.spinner("正在抓取 Bing 搜索结果…"):
             new_cache = run_crawl_sync(brand.strip(), brand.strip(), 10, 20, aliases.strip())
         st.session_state["last_run_ts"] = new_cache.get("ts", "")
+        _new_ts = str(new_cache.get("ts", "")).strip()
+        if _new_ts:
+            date_tag = _new_ts[:10].replace("-", "")  # 落盘文件名用本轮抓取日期
         if str(new_cache.get("status", "")).startswith("error"):
             st.sidebar.error(new_cache["status"])
         elif new_cache.get("items"):
