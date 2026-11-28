@@ -13,7 +13,7 @@
 
 探测页从上到下：
 1. 模式状态条（当前 AI / 搜索 or 自检）
-2. **搜索结果（始终显示）**：独立 daemon 线程后台抓取，侧边栏品牌一填就自动抓，应用每次启动也按持久配置自动抓，界面只读 `selftest_runs/crawler-cache.json` 不阻塞。属网络收录查询（SEO 口径），不等于网页端 GEO。
+2. **搜索结果（始终显示）**：必须点侧边栏「▶ RUN」才抓（不点不跑），daemon 线程后台抓完同步显示，结果写 `selftest_runs/crawler-cache.json`。属网络收录查询（SEO 口径），不等于网页端 GEO。
 3. **AI 回答与质检（选了 AI 才出现）**：程序调 `chat completions` 自动跑问句，结果落盘 `selftest_runs/probe-results-api-<AI名>-<日期>.yaml`，按 AI 分文件不互相覆盖。**没有网页端搜索面板和引用源，citations 为空；不能与网页端 GEO 结果混用。** 落盘后自动把 AI 结论与爬虫结论发给当前 AI 判定：接近写「通过质检」，不一致写「结论不一致，自行甄别」，两份结论与理由一起写进结果 YAML 的 `quality_check` 字段——全程不需要人贴任何东西。
 4. **导出结果**：下载搜索结果 / API 结果 YAML。
 
