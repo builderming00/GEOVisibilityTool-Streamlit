@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -30,6 +31,7 @@ from bs4 import BeautifulSoup
 ROOT = Path(__file__).resolve().parent
 PROBE = ROOT / "probe.py"
 RUN_DIR = ROOT / "selftest_runs"
+CRAWL_CACHE = RUN_DIR / "crawler-cache.json"  # 后台爬虫线程的落盘缓存
 
 INTENTS = ["品牌识别", "探索发现", "选型推荐", "竞品对比", "口碑评价", "其他"]
 SENTIMENTS = ["null", "positive", "neutral", "negative"]
@@ -125,6 +127,7 @@ def build_block(
     evidence: list[str],
     other_brands: list[dict],
     notes: str,
+    quality_check: dict | None = None,
 ) -> str:
     lines = [
         f"- query_id: {qid}",
@@ -156,6 +159,8 @@ def build_block(
     else:
         lines.append("    other_brands: []")
     lines.append("  citations: !INJECT!")
+    if quality_check:
+        lines.extend(quality_check_lines(quality_check))
     lines.append(f"  notes: {q(notes)}")
     return "\n".join(lines) + "\n"
 
@@ -272,6 +277,104 @@ CRAWLER_NOTES = (
     "URL/域名来自搜索引擎，只用于网络收录核对，不进网页端 GEO 报告。"
 )
 
+CRAWL_CONFIG = RUN_DIR / "crawler-config.json"  # 持久配置：开应用时后台线程据此自动抓
+_crawl_lock = threading.Lock()
+
+
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def save_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def start_background_crawl(brand: str, query: str, count: int, timeout: int, aliases: str = "") -> None:
+    """daemon 线程抓一次 Bing，结果写 CRAWL_CACHE；主线程只读缓存，不阻塞。"""
+    def worker():
+        try:
+            items = crawl_bing(query or brand, int(count), int(timeout))
+            payload = {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "brand": brand, "query": query or brand, "aliases": aliases,
+                "items": items, "status": "ok",
+            }
+        except Exception as exc:
+            payload = {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "brand": brand, "query": query or brand, "aliases": aliases,
+                "items": [], "status": f"error: {type(exc).__name__}: {exc}",
+            }
+        with _crawl_lock:
+            save_json(CRAWL_CACHE, payload)
+
+    threading.Thread(target=worker, daemon=True, name="geo-crawler").start()
+
+
+def crawler_summary(cache: dict, brand: str) -> dict:
+    """把爬虫缓存压成一份可对比的结论。"""
+    items = cache.get("items", [])
+    terms = [t for t in [brand] + [a.strip() for a in str(cache.get("aliases", "")).split(",") if a.strip()] if t]
+    hits = 0
+    for it in items:
+        blob = f"{it.get('title', '')} {it.get('snippet', '')} {it.get('url', '')}"
+        if any(t in blob for t in terms):
+            hits += 1
+    domains = sorted({it.get("domain", "") for it in items if it.get("domain")})
+    return {
+        "brand": brand,
+        "total": len(items),
+        "brand_hits": hits,
+        "unique_domains": len(domains),
+        "domains": domains[:10],
+        "top_titles": [it.get("title", "") for it in items[:5]],
+        "status": cache.get("status", ""),
+        "crawled_at": cache.get("ts", ""),
+    }
+
+
+def quality_check_via_api(ai_conclusion: dict, crawler_conclusion: dict,
+                          base_url: str, api_key: str, model: str, timeout: int) -> dict:
+    """用已配置的 API 对比两份结论；返回结构化质检结果。"""
+    prompt = (
+        "你是质检员。下面是对同一品牌的两份结论，请判断它们是否一致（接近）。\n"
+        "【AI 回答结论】\n" + json.dumps(ai_conclusion, ensure_ascii=False) + "\n"
+        "【搜索引擎收录结论】\n" + json.dumps(crawler_conclusion, ensure_ascii=False) + "\n"
+        "判定标准：品牌是否出现、整体评价方向、是否被推荐大体相符即为一致；明显矛盾即为不一致。\n"
+        '只输出一行 JSON：{"verdict":"通过质检" 或 "结论不一致，自行甄别","reason":"一句话理由"}。'
+        "不要输出任何其他内容。"
+    )
+    try:
+        reply, _ = call_chat_api(base_url, api_key, model, prompt, timeout)
+        match = re.search(r"\{[\s\S]*\}", reply)
+        parsed = json.loads(match.group(0)) if match else {}
+    except Exception as exc:
+        parsed = {}
+    verdict = parsed.get("verdict", "")
+    if verdict not in ("通过质检", "结论不一致，自行甄别"):
+        verdict = "结论不一致，自行甄别"
+    return {
+        "verdict": verdict,
+        "ai_conclusion": ai_conclusion,
+        "crawler_conclusion": crawler_conclusion,
+        "reason": parsed.get("reason", "API 未返回有效判定，按不一致处理"),
+    }
+
+
+def quality_check_lines(qc: dict) -> list[str]:
+    lines = [
+        "  quality_check:",
+        f"    verdict: {q(qc['verdict'])}",
+        f"    ai_conclusion: {q(json.dumps(qc['ai_conclusion'], ensure_ascii=False))}",
+        f"    crawler_conclusion: {q(json.dumps(qc['crawler_conclusion'], ensure_ascii=False))}",
+        f"    reason: {q(qc['reason'])}",
+    ]
+    return lines
+
 
 API_NOTES = (
     "API 模式（OpenAI-compatible chat completions）：无网页端搜索面板与引用源；"
@@ -287,6 +390,20 @@ st.caption(
 
 # API 接入状态：API Key 只存会话内存，填了即视为已接入
 API_CONNECTED = bool(st.session_state.get("api_key", "").strip())
+
+# 后台爬虫：应用 run 起来就自动抓一次（daemon 线程，不阻塞界面）
+# 品牌/搜索词取持久配置；没有配置时不启动，等用户在第三个 Tab 填一次后写入配置
+if not st.session_state.get("_bg_crawl_started"):
+    _cfg = load_json(CRAWL_CONFIG, {})
+    if str(_cfg.get("brand", "")).strip():
+        st.session_state["_bg_crawl_started"] = True
+        start_background_crawl(
+            str(_cfg.get("brand", "")).strip(),
+            str(_cfg.get("query", "")).strip(),
+            int(_cfg.get("count", 10)),
+            int(_cfg.get("timeout", 20)),
+            str(_cfg.get("aliases", "")).strip(),
+        )
 
 if not PROBE.exists():
     st.error(f"找不到 probe.py：{PROBE}。请把 skills/geo-probe/probe.py 复制到同目录。")
@@ -666,18 +783,18 @@ with api_tab:
             )
             st.code(api_result_path.read_text(encoding="utf-8"), language="yaml")
 
-# ---------------------------------------------------------------- 爬虫自检
+# ---------------------------------------------------------------- 搜索 / 爬虫自检
 with crawler_tab:
     if API_CONNECTED:
-        st.caption("已接入 API：本页作为爬虫自检，可对照 LLM 回答核对品牌在搜索结果中的收录表现。")
+        st.caption("已接入 API：本页为「爬虫自检」，后台自动抓取 + AI 质检对比。")
     else:
-        st.info("未接入 API，当前仅支持 Bing 收录查询。如需切换为爬虫自检，请先在「API 配置与自动跑」填入 API Key。")
+        st.info("未接入 API：本页为「搜索」，后台自动抓取 Bing 收录结果；填入 API Key 后自动升级为「爬虫自检」。")
     st.caption(
         "数据来源是 Bing 公开搜索结果页，属于收录查询（SEO 口径），"
         "不是 LLM 回答，也不等于网页端 GEO。结果单独落盘并标注。"
     )
 
-    st.header("1. 抓取设置")
+    st.header("1. 后台抓取设置（保存后开应用自动抓一次）")
     c1, c2, c3 = st.columns([2, 2, 1])
     crawler_brand = c1.text_input("品牌名", key="crawler_brand")
     crawler_query = c2.text_input("搜索词（留空=品牌名）", key="crawler_query")
@@ -686,76 +803,106 @@ with crawler_tab:
     crawler_aliases = c4.text_input("品牌别名（逗号分隔）", key="crawler_aliases")
     crawler_date = c5.text_input("日期标识", value=datetime.now().strftime("%Y%m%d"), key="crawler_date")
     crawler_timeout = c6.number_input("超时（秒）", min_value=10, max_value=60, value=20, key="crawler_timeout")
-    st.caption("仅抓取公开搜索结果页；请控制频率，遵守 robots.txt 与平台条款。")
 
-    if st.button("抓取预览（不落盘）", type="primary", key="crawl_preview"):
-        cb = crawler_brand.strip()
-        cq = crawler_query.strip() or cb
-        if not cb or not cq:
-            st.error("请至少填品牌名。")
-        else:
-            try:
-                items = crawl_bing(cq, int(crawler_count), int(crawler_timeout))
-                st.session_state["crawler_items"] = items
-                st.session_state["crawler_brand"] = cb
-                st.session_state["crawler_query"] = cq
-                st.session_state["crawler_date"] = crawler_date
-                if items:
-                    st.success(f"抓到 {len(items)} 条结果，可预览并确认落盘。")
-                else:
-                    st.warning("没解析到结果，Bing 页面结构可能变了；可稍后重试。")
-            except Exception as exc:
-                st.error(f"抓取失败：{type(exc).__name__}: {exc}")
+    col_start, col_refresh = st.columns([1, 1])
+    with col_start:
+        if st.button("保存配置并后台重抓", type="primary", key="crawl_start"):
+            cb = crawler_brand.strip()
+            cq = crawler_query.strip() or cb
+            if not cb:
+                st.error("请填品牌名。")
+            else:
+                save_json(CRAWL_CONFIG, {
+                    "brand": cb, "query": cq, "count": int(crawler_count),
+                    "timeout": int(crawler_timeout), "aliases": crawler_aliases.strip(),
+                })
+                start_background_crawl(cb, cq, int(crawler_count), int(crawler_timeout), crawler_aliases.strip())
+                st.session_state["_bg_crawl_started"] = True
+                st.success("后台线程已启动，正在抓取；点「刷新结果」查看。")
+    with col_refresh:
+        if st.button("刷新结果", key="crawl_refresh"):
+            st.rerun()
+    st.caption("抓取在 daemon 线程里跑，不阻塞界面；应用启动时会按保存的配置自动重抓一次。请控制频率，遵守 robots.txt。")
 
-    items = st.session_state.get("crawler_items", [])
-    if items:
-        cb = st.session_state.get("crawler_brand", "")
-        cq = st.session_state.get("crawler_query", "")
-        terms = [cb] + [a.strip() for a in crawler_aliases.split(",") if a.strip()]
+    cache = load_json(CRAWL_CACHE, {})
+    items = cache.get("items", [])
+    cb = str(cache.get("brand", crawler_brand)).strip()
+    cq = str(cache.get("query", "")).strip() or cb
+    aliases_saved = str(cache.get("aliases", crawler_aliases)).strip()
+    terms = [t for t in [cb] + [a.strip() for a in aliases_saved.split(",") if a.strip()] if t]
+
+    st.subheader("2. 后台抓取结果")
+    st.caption(f"缓存时间：{cache.get('ts', '尚未抓取')} · 状态：{cache.get('status', '等待后台线程')}")
+    if cache.get("status", "").startswith("error"):
+        st.error(cache["status"])
+    elif not items:
+        st.info("后台线程还没写入结果；填品牌名点「保存配置并后台重抓」，然后刷新。")
+    else:
         rows: list[dict] = []
         for it in items:
             blob = f"{it['title']} {it['snippet']} {it['url']}"
             hits = sum(blob.count(t) for t in terms if t)
-            rows.append(
-                {
-                    "排名": it["rank"],
-                    "标题": it["title"][:60],
-                    "域名": it["domain"],
-                    "品牌命中": hits,
-                }
-            )
-        st.subheader("2. 抓取预览")
+            rows.append({
+                "排名": it["rank"], "标题": it["title"][:60],
+                "域名": it["domain"], "品牌命中": hits,
+            })
         st.dataframe(rows, width="stretch", hide_index=True)
         hit_count = sum(1 for r in rows if r["品牌命中"] > 0)
         domain_count = len({it["domain"] for it in items if it["domain"]})
+        crawl_result = crawler_summary(cache, cb)
         st.caption(f"共 {len(items)} 条 · 品牌命中 {hit_count} 条 · 独立域名 {domain_count} 个")
+        st.json(crawl_result)
+
+        # 有 API 时：对比 AI 结论与爬虫结论，写 quality_check
+        if API_CONNECTED:
+            st.subheader("3. AI 质检对比（有 API 时启用）")
+            st.caption("把 AI 结论贴进来，与上面的爬虫结论对比；接近写「通过质检」，不一致写「结论不一致，自行甄别」。")
+            ai_text = st.text_area("AI 结论（可贴 API/手动模式的 gist 或摘要）", key="qc_ai_text", height=90)
+            if st.button("运行质检对比", type="primary", key="qc_run"):
+                if not ai_text.strip() or not items:
+                    st.error("需要 AI 结论文本和爬虫结果都就绪。")
+                else:
+                    ai_conclusion = {
+                        "brand": api_brand.strip() if st.session_state.get("api_brand") else cb,
+                        "gist": ai_text.strip(),
+                        "source": "用户粘贴的 AI 结论",
+                    }
+                    with st.spinner("调用 API 对比中..."):
+                        qc = quality_check_via_api(
+                            ai_conclusion, crawl_result,
+                            st.session_state.get("api_base_url", "https://api.deepseek.com"),
+                            st.session_state.get("api_key", ""),
+                            st.session_state.get("api_model", "deepseek-chat"),
+                            int(st.session_state.get("api_timeout", 60)),
+                        )
+                    st.session_state["last_qc"] = qc
+                    if qc["verdict"] == "通过质检":
+                        st.success(f"通过质检 · {qc['reason']}")
+                    else:
+                        st.warning(f"结论不一致，自行甄别 · {qc['reason']}")
+                    st.json(qc)
+            qc = st.session_state.get("last_qc")
+            if qc:
+                st.caption("质检结论会写入落盘文件的 quality_check 字段。")
 
         if st.button("确认落盘到 probe 结果", type="primary", key="crawl_persist"):
-            date_tag = st.session_state.get("crawler_date", datetime.now().strftime("%Y%m%d"))
+            date_tag = crawler_date or datetime.now().strftime("%Y%m%d")
             result_path = RUN_DIR / f"probe-results-crawler-{date_tag}.yaml"
             log_path = RUN_DIR / f"probe-log-crawler-{date_tag}.jsonl"
-            rc, out, err = run_probe(
-                [
-                    "init",
-                    str(result_path),
-                    "--brand", cb,
-                    "--llm", "Bing-Crawler",
-                    "--total", str(len(items)),
-                    "--probed-at", datetime.now().isoformat(timespec="seconds"),
-                    "--probed-by", "Streamlit UI（Bing 搜索收录）",
-                    "--overwrite",
-                ]
-            )
+            rc, out, err = run_probe([
+                "init", str(result_path), "--brand", cb, "--llm", "Bing-Crawler",
+                "--total", str(len(items)), "--probed-at", datetime.now().isoformat(timespec="seconds"),
+                "--probed-by", "Streamlit UI（Bing 搜索收录）", "--overwrite",
+            ])
             if rc != 0:
                 st.error(err.strip() or out.strip())
             else:
                 urls = list(dict.fromkeys(it["url"] for it in items if it["url"]))
-                tmp = tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", suffix=".txt", delete=False
-                )
+                tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False)
                 tmp.write("\n".join(urls))
                 tmp.close()
                 ok = 0
+                qc = st.session_state.get("last_qc") if API_CONNECTED else None
                 for it in items:
                     qid = f"q{it['rank']:03d}"
                     blob = f"{it['title']} {it['snippet']} {it['url']}"
@@ -763,49 +910,31 @@ with crawler_tab:
                     gist = f"第 {it['rank']} 条：{it['title']}。{it['snippet'][:80]}".strip()[:120]
                     evidence = [f"{it['title']} — {it['snippet']}"] if hits else []
                     block = build_block(
-                        qid=qid,
-                        intent="搜索收录",
-                        text=cq,
+                        qid=qid, intent="搜索收录", text=cq,
                         answer_chars=len(it["title"]) + len(it["snippet"]),
-                        gist=gist,
-                        brand=cb,
-                        mentions=hits,
-                        sentiment="null",
-                        rank=it["rank"],
-                        recommended="null",
-                        evidence=evidence,
-                        other_brands=[],
-                        notes=CRAWLER_NOTES,
+                        gist=gist, brand=cb, mentions=hits, sentiment="null",
+                        rank=it["rank"], recommended="null", evidence=evidence,
+                        other_brands=[], notes=CRAWLER_NOTES, quality_check=qc,
                     )
                     rc, out, err = run_probe(
-                        ["append", str(result_path), "--citations-from", tmp.name],
-                        input_text=block,
+                        ["append", str(result_path), "--citations-from", tmp.name], input_text=block,
                     )
                     if rc != 0:
                         st.error(f"{qid} 落盘失败：{err.strip() or out.strip()}")
                         continue
-                    run_probe(
-                        [
-                            "log",
-                            str(log_path),
-                            "--qid", qid,
-                            "--intent", "搜索收录",
-                            "--llm", "crawler",
-                            "--recipe", "crawler",
-                            "--panel-opened", "true",
-                            "--urls-found", "1",
-                            "--domains-unique", "1",
-                        ]
-                    )
+                    run_probe([
+                        "log", str(log_path), "--qid", qid, "--intent", "搜索收录",
+                        "--llm", "crawler", "--recipe", "crawler",
+                        "--panel-opened", "true", "--urls-found", "1", "--domains-unique", "1",
+                    ])
                     ok += 1
                 Path(tmp.name).unlink(missing_ok=True)
                 st.session_state["crawler_result_path"] = str(result_path)
-                st.session_state["crawler_log_path"] = str(log_path)
-                st.success(f"搜索结果落盘完成：{ok}/{len(items)} 条；URL {len(urls)} 条 / 域名 {domain_count} 个")
+                st.success(f"落盘完成：{ok}/{len(items)} 条；URL {len(urls)} 条 / 域名 {domain_count} 个；质检={qc['verdict'] if qc else '未启用'}")
 
     if st.session_state.get("crawler_result_path"):
         crawler_result = Path(st.session_state["crawler_result_path"])
-        st.header("3. 导出结果")
+        st.header("4. 导出结果")
         st.download_button(
             "下载搜索结果 YAML",
             data=crawler_result.read_text(encoding="utf-8"),
