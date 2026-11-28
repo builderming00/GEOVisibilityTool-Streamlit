@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """GEOVisibilityTool · probe 本地封装 UI
 
-Tab 1 手动粘贴（网页端 GEO）：用户粘贴 LLM 网页回答，probe.py 落盘。
-Tab 2 API 配置与自动跑：调 OpenAI-compatible chat completions，结果单独落盘。
-Tab 3 搜索 / 爬虫自检（Bing）：未接入 API 时叫「搜索」，接入后叫「爬虫自检」；
-        抓公开搜索结果页，统计品牌命中/域名/URL，单独标注，不混进 GEO 报告。
+侧边栏 = 唯一配置区（品牌 / 别名 / 问句数 / 日期），全局共用，爬虫自动读取。
+Tab 1 手动粘贴（网页端 GEO）：粘贴 LLM 网页回答，probe.py 落盘。
+Tab 2 API 设置：专门填 API Key / Base URL / 模型（仅会话内存，不写文件）。
+Tab 3 API 自动跑：调 chat completions，结果单独落盘。
+Tab 4 搜索 / 爬虫自检（Bing）：后台 daemon 线程自动抓；未接入 API 叫「搜索」，
+        接入后叫「爬虫自检」并启用 AI 质检对比，写 quality_check 字段。
 
 启动：
     "D:\\python\\unll 1\\.venv\\Scripts\\python.exe" -m streamlit run "D:\\python\\unll 1\\ui_streamlit.py"
@@ -31,13 +33,16 @@ from bs4 import BeautifulSoup
 ROOT = Path(__file__).resolve().parent
 PROBE = ROOT / "probe.py"
 RUN_DIR = ROOT / "selftest_runs"
-CRAWL_CACHE = RUN_DIR / "crawler-cache.json"  # 后台爬虫线程的落盘缓存
+CRAWL_CACHE = RUN_DIR / "crawler-cache.json"   # 后台爬虫线程的落盘缓存
+CRAWL_CONFIG = RUN_DIR / "crawler-config.json"  # 持久配置：开应用时后台线程据此自动抓
+_crawl_lock = threading.Lock()
 
 INTENTS = ["品牌识别", "探索发现", "选型推荐", "竞品对比", "口碑评价", "其他"]
 SENTIMENTS = ["null", "positive", "neutral", "negative"]
 RECOMMENDATIONS = ["null", "true", "false"]
 
 
+# ---------------------------------------------------------------- 工具函数
 def q(value: str) -> str:
     """用 JSON 字符串写 YAML，规避中文/换行/引号破坏 YAML。"""
     return json.dumps(value if value is not None else "", ensure_ascii=False)
@@ -46,12 +51,8 @@ def q(value: str) -> str:
 def run_probe(args: list[str], input_text: str | None = None) -> tuple[int, str, str]:
     cmd = [sys.executable, str(PROBE), *args]
     proc = subprocess.run(
-        cmd,
-        input=input_text,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        cwd=str(ROOT),
+        cmd, input=input_text, text=True, encoding="utf-8",
+        capture_output=True, cwd=str(ROOT),
     )
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -101,32 +102,27 @@ def parse_other_brands(raw: str) -> list[dict]:
         sentiment = parts[2] if len(parts) > 2 and parts[2] not in ("", "-") else "null"
         rank = parts[3] if len(parts) > 3 and parts[3].isdigit() else "null"
         recommended = parts[4] if len(parts) > 4 and parts[4] in ("true", "false") else "null"
-        rows.append(
-            {
-                "name": name,
-                "mentions": mentions,
-                "sentiment": sentiment,
-                "rank": rank,
-                "recommended": recommended,
-            }
-        )
+        rows.append({
+            "name": name, "mentions": mentions, "sentiment": sentiment,
+            "rank": rank, "recommended": recommended,
+        })
     return rows
 
 
+def quality_check_lines(qc: dict) -> list[str]:
+    return [
+        "  quality_check:",
+        f"    verdict: {q(qc['verdict'])}",
+        f"    ai_conclusion: {q(json.dumps(qc['ai_conclusion'], ensure_ascii=False))}",
+        f"    crawler_conclusion: {q(json.dumps(qc['crawler_conclusion'], ensure_ascii=False))}",
+        f"    reason: {q(qc['reason'])}",
+    ]
+
+
 def build_block(
-    qid: str,
-    intent: str,
-    text: str,
-    answer_chars: int,
-    gist: str,
-    brand: str,
-    mentions: int,
-    sentiment: str,
-    rank: int,
-    recommended: str,
-    evidence: list[str],
-    other_brands: list[dict],
-    notes: str,
+    qid: str, intent: str, text: str, answer_chars: int, gist: str, brand: str,
+    mentions: int, sentiment: str, rank: int, recommended: str,
+    evidence: list[str], other_brands: list[dict], notes: str,
     quality_check: dict | None = None,
 ) -> str:
     lines = [
@@ -167,10 +163,7 @@ def build_block(
 
 def recipe_for(llm: str) -> str:
     return {
-        "DeepSeek": "deepseek",
-        "豆包": "doubao",
-        "Kimi": "kimi",
-        "千问": "qwen",
+        "DeepSeek": "deepseek", "豆包": "doubao", "Kimi": "kimi", "千问": "qwen",
     }.get(llm, "fallback")
 
 
@@ -193,10 +186,7 @@ def call_chat_api(base_url: str, api_key: str, model: str, prompt: str, timeout:
     request = urllib.request.Request(
         endpoint,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -225,11 +215,8 @@ def auto_summary(answer: str, brand_terms: list[str]) -> dict:
     sentences = re.split(r"[。！？\n]", answer)
     evidence = [s.strip() for s in sentences if s.strip() and any(t in s for t in terms)][:5]
     return {
-        "mentions": mentions,
-        "gist": gist,
-        "sentiment": sentiment,
-        "recommended": recommended,
-        "evidence": evidence,
+        "mentions": mentions, "gist": gist, "sentiment": sentiment,
+        "recommended": recommended, "evidence": evidence,
     }
 
 
@@ -244,10 +231,8 @@ BING_HEADERS = {
 def crawl_bing(query: str, count: int, timeout: int) -> list[dict]:
     """抓 Bing 公开搜索结果页，返回 [{rank,title,url,snippet,domain}]。"""
     response = requests.get(
-        "https://www.bing.com/search",
-        params={"q": query, "count": count},
-        headers=BING_HEADERS,
-        timeout=timeout,
+        "https://www.bing.com/search", params={"q": query, "count": count},
+        headers=BING_HEADERS, timeout=timeout,
     )
     response.raise_for_status()
     soup = BeautifulSoup(response.text, "html.parser")
@@ -258,15 +243,13 @@ def crawl_bing(query: str, count: int, timeout: int) -> list[dict]:
             continue
         snippet_el = li.select_one(".b_caption p") or li.select_one(".b_snippet") or li.select_one("p")
         url = a.get("href", "").strip()
-        items.append(
-            {
-                "rank": len(items) + 1,
-                "title": a.get_text(" ", strip=True),
-                "url": url,
-                "snippet": snippet_el.get_text(" ", strip=True) if snippet_el else "",
-                "domain": urlparse(url).hostname or "",
-            }
-        )
+        items.append({
+            "rank": len(items) + 1,
+            "title": a.get_text(" ", strip=True),
+            "url": url,
+            "snippet": snippet_el.get_text(" ", strip=True) if snippet_el else "",
+            "domain": urlparse(url).hostname or "",
+        })
         if len(items) >= count:
             break
     return items
@@ -276,9 +259,10 @@ CRAWLER_NOTES = (
     "Bing 公开搜索结果页机械抓取，非 LLM 回答；"
     "URL/域名来自搜索引擎，只用于网络收录核对，不进网页端 GEO 报告。"
 )
-
-CRAWL_CONFIG = RUN_DIR / "crawler-config.json"  # 持久配置：开应用时后台线程据此自动抓
-_crawl_lock = threading.Lock()
+API_NOTES = (
+    "API 模式（OpenAI-compatible chat completions）：无网页端搜索面板与引用源；"
+    "摘要/情感由关键词自动推断，需人工复核。不可与网页端 GEO 结果混用。"
+)
 
 
 def load_json(path: Path, default):
@@ -326,14 +310,10 @@ def crawler_summary(cache: dict, brand: str) -> dict:
             hits += 1
     domains = sorted({it.get("domain", "") for it in items if it.get("domain")})
     return {
-        "brand": brand,
-        "total": len(items),
-        "brand_hits": hits,
-        "unique_domains": len(domains),
-        "domains": domains[:10],
+        "brand": brand, "total": len(items), "brand_hits": hits,
+        "unique_domains": len(domains), "domains": domains[:10],
         "top_titles": [it.get("title", "") for it in items[:5]],
-        "status": cache.get("status", ""),
-        "crawled_at": cache.get("ts", ""),
+        "status": cache.get("status", ""), "crawled_at": cache.get("ts", ""),
     }
 
 
@@ -352,7 +332,7 @@ def quality_check_via_api(ai_conclusion: dict, crawler_conclusion: dict,
         reply, _ = call_chat_api(base_url, api_key, model, prompt, timeout)
         match = re.search(r"\{[\s\S]*\}", reply)
         parsed = json.loads(match.group(0)) if match else {}
-    except Exception as exc:
+    except Exception:
         parsed = {}
     verdict = parsed.get("verdict", "")
     if verdict not in ("通过质检", "结论不一致，自行甄别"):
@@ -365,52 +345,18 @@ def quality_check_via_api(ai_conclusion: dict, crawler_conclusion: dict,
     }
 
 
-def quality_check_lines(qc: dict) -> list[str]:
-    lines = [
-        "  quality_check:",
-        f"    verdict: {q(qc['verdict'])}",
-        f"    ai_conclusion: {q(json.dumps(qc['ai_conclusion'], ensure_ascii=False))}",
-        f"    crawler_conclusion: {q(json.dumps(qc['crawler_conclusion'], ensure_ascii=False))}",
-        f"    reason: {q(qc['reason'])}",
-    ]
-    return lines
-
-
-API_NOTES = (
-    "API 模式（OpenAI-compatible chat completions）：无网页端搜索面板与引用源；"
-    "摘要/情感由关键词自动推断，需人工复核。不可与网页端 GEO 结果混用。"
-)
-
-st.set_page_config(page_title="GEO Probe 本地封装 UI", layout="wide")
-st.title("GEOVisibilityTool · Probe 本地封装 UI")
-st.caption(
-    "核心功能：网页端手动粘贴（真 GEO）与 API 自动跑（无网页引用源，单独落盘）；"
-    "另附 Bing 搜索收录查询。"
-)
-
-# API 接入状态：API Key 只存会话内存，填了即视为已接入
-API_CONNECTED = bool(st.session_state.get("api_key", "").strip())
-
-# 后台爬虫：应用 run 起来就自动抓一次（daemon 线程，不阻塞界面）
-# 品牌/搜索词取持久配置；没有配置时不启动，等用户在第三个 Tab 填一次后写入配置
-if not st.session_state.get("_bg_crawl_started"):
-    _cfg = load_json(CRAWL_CONFIG, {})
-    if str(_cfg.get("brand", "")).strip():
-        st.session_state["_bg_crawl_started"] = True
-        start_background_crawl(
-            str(_cfg.get("brand", "")).strip(),
-            str(_cfg.get("query", "")).strip(),
-            int(_cfg.get("count", 10)),
-            int(_cfg.get("timeout", 20)),
-            str(_cfg.get("aliases", "")).strip(),
-        )
+# ---------------------------------------------------------------- 页面
+st.set_page_config(page_title="GEO Probe", layout="wide")
+st.title("GEOVisibilityTool · Probe")
+st.caption("侧边栏统一配置；爬虫在后台线程自动运行；API 设置单独一个 Tab。")
 
 if not PROBE.exists():
     st.error(f"找不到 probe.py：{PROBE}。请把 skills/geo-probe/probe.py 复制到同目录。")
     st.stop()
 
+# ---------------------------------------------------------------- 侧边栏：唯一配置区
 with st.sidebar:
-    st.header("手动模式 · 初始化 run")
+    st.header("全局配置（只填一次）")
     brand = st.text_input("品牌名", key="brand")
     aliases = st.text_input("品牌别名（逗号分隔）", key="aliases")
     llm = st.selectbox("目标 LLM", ["DeepSeek", "豆包", "Kimi", "千问", "自定义"], key="llm")
@@ -419,6 +365,18 @@ with st.sidebar:
     date_tag = st.text_input("日期标识", value=datetime.now().strftime("%Y%m%d"), key="date_tag")
     allow_overwrite = st.checkbox("允许覆盖同名结果文件", value=False, key="allow_overwrite")
 
+    # 品牌或别名一变，就更新持久配置并重启后台爬虫（应用 run 起来即自动抓，不再问用户）
+    global_key = (brand.strip(), aliases.strip(), int(n_queries))
+    if global_key != st.session_state.get("_global_key"):
+        st.session_state["_global_key"] = global_key
+        if brand.strip():
+            save_json(CRAWL_CONFIG, {
+                "brand": brand.strip(), "query": brand.strip(), "aliases": aliases.strip(),
+                "count": 10, "timeout": 20,
+            })
+            start_background_crawl(brand.strip(), brand.strip(), 10, 20, aliases.strip())
+            st.session_state["_bg_crawl_started"] = True
+
     if st.button("初始化手动 run", type="primary"):
         if not brand.strip():
             st.error("请先填品牌名。")
@@ -426,21 +384,12 @@ with st.sidebar:
             st.error("请填目标 LLM 名称。")
         else:
             RUN_DIR.mkdir(parents=True, exist_ok=True)
-            slug = {
-                "DeepSeek": "deepseek",
-                "豆包": "doubao",
-                "Kimi": "kimi",
-                "千问": "qwen",
-            }.get(llm, "custom")
+            slug = {"DeepSeek": "deepseek", "豆包": "doubao", "Kimi": "kimi", "千问": "qwen"}.get(llm, "custom")
             result_path = RUN_DIR / f"probe-results-{slug}-{date_tag}.yaml"
             log_path = RUN_DIR / f"probe-log-{slug}-{date_tag}.jsonl"
             args = [
-                "init",
-                str(result_path),
-                "--brand", brand.strip(),
-                "--llm", llm_name.strip(),
-                "--total", str(n_queries),
-                "--probed-at", datetime.now().isoformat(timespec="seconds"),
+                "init", str(result_path), "--brand", brand.strip(), "--llm", llm_name.strip(),
+                "--total", str(n_queries), "--probed-at", datetime.now().isoformat(timespec="seconds"),
                 "--probed-by", "Streamlit UI（人工粘贴浏览器回答）",
             ]
             if allow_overwrite:
@@ -456,29 +405,38 @@ with st.sidebar:
                 st.error(err.strip() or out.strip())
 
     st.divider()
-    st.subheader("当前手动 run")
     result_path = Path(st.session_state.get("result_path", "")) if st.session_state.get("result_path") else None
     log_path = Path(st.session_state.get("log_path", "")) if st.session_state.get("log_path") else None
-    st.write(f"结果文件：{result_path.name if result_path else '未初始化'}")
-    st.write(f"日志文件：{log_path.name if log_path else '未初始化'}")
+    st.caption(f"手动结果：{result_path.name if result_path else '未初始化'}")
 
+# ---------------------------------------------------------------- 页面启动：按持久配置自动起爬虫
+if not st.session_state.get("_bg_crawl_started"):
+    _cfg = load_json(CRAWL_CONFIG, {})
+    if str(_cfg.get("brand", "")).strip():
+        st.session_state["_bg_crawl_started"] = True
+        start_background_crawl(
+            str(_cfg.get("brand", "")).strip(), str(_cfg.get("query", "")).strip(),
+            int(_cfg.get("count", 10)), int(_cfg.get("timeout", 20)),
+            str(_cfg.get("aliases", "")).strip(),
+        )
+
+# API 接入状态：Key 只在会话内存
+API_CONNECTED = bool(st.session_state.get("api_key", "").strip())
 crawler_tab_label = "爬虫自检（Bing）" if API_CONNECTED else "搜索（Bing）"
-manual_tab, api_tab, crawler_tab = st.tabs(
-    ["手动粘贴（网页端 GEO）", "API 配置与自动跑", crawler_tab_label]
-)
+manual_tab, api_setup_tab, api_run_tab, crawler_tab = st.tabs([
+    "手动粘贴（网页端 GEO）", "API 设置", "API 自动跑", crawler_tab_label,
+])
 
-# ---------------------------------------------------------------- 手动模式
+# ---------------------------------------------------------------- Tab 1 手动粘贴
 with manual_tab:
-    st.caption("问句在下方直接填写；回答从目标 LLM 网页复制粘贴。追加一条就立即写盘，不会丢。")
-    st.caption("DeepSeek 使用提示：先登录网页版，打开“智能搜索”；每条问题开一个新对话。")
-
+    st.caption("问句在下方填写；回答从目标 LLM 网页复制粘贴。追加一条就立刻写盘。")
+    st.caption("DeepSeek 使用提示：先登录网页版，打开「智能搜索」；每条问题开一个新对话。")
     if not result_path or not result_path.exists():
-        st.info("请先在左侧填品牌名并点击“初始化手动 run”。")
+        st.info("请先在左侧填品牌名并点击「初始化手动 run」。")
     else:
-        alias_list = [a.strip() for a in st.session_state.get("aliases", "").split(",") if a.strip()]
-        brand_name = st.session_state.get("brand", "").strip()
+        alias_list = [a.strip() for a in aliases.split(",") if a.strip()]
+        brand_name = brand.strip()
         target_terms = [brand_name] + alias_list
-
         for i in range(1, int(n_queries) + 1):
             qid = f"q{i:03d}"
             with st.expander(f"{qid} · 填写与追加", expanded=(i == 1)):
@@ -486,14 +444,8 @@ with manual_tab:
                 query_text = col_a.text_area(f"{qid} 问句", key=f"text_{i}", height=70)
                 intent = col_b.selectbox(f"{qid} 意图", INTENTS, key=f"intent_{i}")
                 answer = st.text_area(f"{qid} 粘贴完整回答", key=f"answer_{i}", height=140)
-                pasted_sources = st.text_area(
-                    f"{qid} 搜索来源 URL（可选，每行一个）",
-                    key=f"sources_{i}",
-                    height=70,
-                    help="DeepSeek 回答末尾“N 个网页”面板里的 URL；也可以留空，只靠正文里的裸 URL。",
-                )
+                pasted_sources = st.text_area(f"{qid} 搜索来源 URL（可选，每行一个）", key=f"sources_{i}", height=70)
                 gist = st.text_area(f"{qid} 回答摘要 gist", key=f"gist_{i}", height=70)
-
                 m_col, s_col, r_col, rec_col = st.columns([1, 1, 1, 1])
                 mentions = m_col.number_input("字面提及次数", min_value=0, value=0, key=f"mentions_{i}")
                 if m_col.button("从回答统计", key=f"count_{i}"):
@@ -504,348 +456,212 @@ with manual_tab:
                 rank = r_col.number_input("排名（0=不适用）", min_value=0, value=0, key=f"rank_{i}")
                 recommended = rec_col.selectbox("是否推荐", RECOMMENDATIONS, key=f"recommended_{i}")
                 evidence = st.text_area("命中原句（每行一条）", key=f"evidence_{i}", height=60)
-                other_raw = st.text_area(
-                    "其他品牌（每行：名称,提及数,情感,排名,是否推荐）", key=f"others_{i}", height=60
-                )
-                notes = st.text_area("备注（0 收录 / 误识别 / 描述性提及等）", key=f"notes_{i}", height=60)
-
+                other_raw = st.text_area("其他品牌（每行：名称,提及数,情感,排名,是否推荐）", key=f"others_{i}", height=60)
+                notes = st.text_area("备注", key=f"notes_{i}", height=60)
                 panel_col, found_col = st.columns([1, 1])
                 panel_opened = panel_col.checkbox("已打开搜索来源面板", key=f"panel_{i}")
                 urls_found = found_col.number_input("面板里看到的 URL 数", min_value=0, value=0, key=f"found_{i}")
-
                 urls = extract_urls(answer, pasted_sources)
                 domains = unique_domains(urls)
                 st.caption(f"将写入 citations：{len(urls)} 条 URL / {len(domains)} 个域名")
-
                 if st.button(f"追加 {qid} 结果", key=f"append_{i}", type="primary"):
                     if not query_text.strip():
                         st.error("问句不能为空。")
                     elif not answer.strip():
                         st.error("请先粘贴 LLM 网页的真实回答。")
                     else:
-                        tmp = tempfile.NamedTemporaryFile(
-                            mode="w", encoding="utf-8", suffix=".txt", delete=False
-                        )
+                        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False)
                         tmp.write("\n".join(urls))
                         tmp.close()
                         block = build_block(
-                            qid=qid,
-                            intent=intent,
-                            text=query_text.strip(),
-                            answer_chars=len(answer),
-                            gist=gist.strip() or "未填写摘要",
-                            brand=brand_name,
-                            mentions=int(mentions),
-                            sentiment=sentiment,
-                            rank=int(rank),
-                            recommended=recommended,
+                            qid=qid, intent=intent, text=query_text.strip(), answer_chars=len(answer),
+                            gist=gist.strip() or "未填写摘要", brand=brand_name, mentions=int(mentions),
+                            sentiment=sentiment, rank=int(rank), recommended=recommended,
                             evidence=[line.strip() for line in evidence.splitlines() if line.strip()],
-                            other_brands=parse_other_brands(other_raw),
-                            notes=notes.strip(),
+                            other_brands=parse_other_brands(other_raw), notes=notes.strip(),
                         )
-                        rc, out, err = run_probe(
-                            ["append", str(result_path), "--citations-from", tmp.name],
-                            input_text=block,
-                        )
+                        rc, out, err = run_probe(["append", str(result_path), "--citations-from", tmp.name], input_text=block)
                         Path(tmp.name).unlink(missing_ok=True)
                         if rc != 0:
                             st.error(err.strip() or out.strip())
                         else:
-                            rc2, out2, err2 = run_probe(
-                                [
-                                    "log",
-                                    str(log_path),
-                                    "--qid", qid,
-                                    "--intent", intent,
-                                    "--llm", st.session_state.get("llm_name", llm_name),
-                                    "--recipe", recipe_for(llm),
-                                    "--panel-opened", "true" if panel_opened else "false",
-                                    "--urls-found", str(int(urls_found)),
-                                    "--domains-unique", str(len(domains)),
-                                ]
-                            )
-                            if rc2 == 0:
-                                st.success(f"{qid} 已落盘（answer_chars={len(answer)}，citations={len(urls)}）。")
-                            else:
-                                st.warning(f"{qid} 结果已落盘，但日志写入失败：{err2.strip() or out2.strip()}")
+                            run_probe([
+                                "log", str(log_path), "--qid", qid, "--intent", intent,
+                                "--llm", st.session_state.get("llm_name", llm_name), "--recipe", recipe_for(llm),
+                                "--panel-opened", "true" if panel_opened else "false",
+                                "--urls-found", str(int(urls_found)), "--domains-unique", str(len(domains)),
+                            ])
+                            st.success(f"{qid} 已落盘（citations={len(urls)}）。")
+        st.header("导出结果")
+        st.download_button("下载手动模式结果 YAML", data=result_path.read_text(encoding="utf-8"),
+                           file_name=result_path.name, mime="text/yaml")
 
-        st.header("导出结果（手动模式）")
-        st.download_button(
-            "下载手动模式结果 YAML",
-            data=result_path.read_text(encoding="utf-8"),
-            file_name=result_path.name,
-            mime="text/yaml",
-        )
-        st.code(result_path.read_text(encoding="utf-8"), language="yaml")
-
-# ---------------------------------------------------------------- API 模式
-with api_tab:
-    st.warning(
-        "API 模式与网页端 GEO 不等价：标准 chat completions 不带网页搜索面板和“N 个网页”引用源，"
-        "citations 会为空。结果单独落盘，不能拿去当网页端可见度报告。"
-    )
-
-    st.header("1. API 配置（仅存当前会话内存，不写文件）")
-    cfg_col1, cfg_col2, cfg_col3 = st.columns([2, 2, 1])
-    api_key = cfg_col1.text_input(
-        "API Key",
-        type="password",
-        key="api_key",
-        help="只保存在当前 Streamlit 会话内存；不要发到聊天里，也不要提交到 git。",
-    )
-    base_url = cfg_col2.text_input(
-        "Base URL",
-        value="https://api.deepseek.com",
-        key="api_base_url",
-        help="OpenAI 兼容地址，例如 https://api.deepseek.com 或 https://api.deepseek.com/v1",
-    )
-    model = cfg_col3.text_input("模型", value="deepseek-chat", key="api_model")
-    timeout = st.number_input("单次超时（秒）", min_value=10, max_value=180, value=60, key="api_timeout")
-
+# ---------------------------------------------------------------- Tab 2 API 设置（专门填 Key）
+with api_setup_tab:
+    st.header("API 设置")
+    st.caption("只存在当前会话内存，不写文件、不进 git。API 自动跑与质检对比都读这里的配置。")
+    c1, c2, c3 = st.columns([2, 2, 1])
+    st.text_input("API Key", type="password", key="api_key",
+                  help="只保存在当前 Streamlit 会话内存；不要发到聊天里，也不要提交到 git。")
+    c2.text_input("Base URL", value="https://api.deepseek.com", key="api_base_url")
+    c3.text_input("模型", value="deepseek-chat", key="api_model")
+    st.number_input("单次超时（秒）", min_value=10, max_value=180, value=60, key="api_timeout")
     if st.button("测试连接"):
-        if not api_key.strip():
+        key = st.session_state.get("api_key", "").strip()
+        if not key:
             st.error("请先填 API Key。")
         else:
             try:
                 reply, usage = call_chat_api(
-                    base_url, api_key.strip(), model.strip(), "请只回复 OK 两个字母。", int(timeout)
+                    st.session_state["api_base_url"], key, st.session_state["api_model"],
+                    "请只回复 OK 两个字母。", int(st.session_state["api_timeout"]),
                 )
                 st.success(f"连接成功：{reply[:80]}（usage={usage}）")
             except urllib.error.HTTPError as e:
-                detail = e.read().decode("utf-8", errors="replace")[:300]
-                st.error(f"HTTP {e.code}: {detail}")
+                st.error(f"HTTP {e.code}: {e.read().decode('utf-8', errors='replace')[:300]}")
             except Exception as e:
                 st.error(f"连接失败：{type(e).__name__}: {e}")
-
     st.divider()
-    st.header("2. 问句与自动跑")
-    api_brand = st.text_input("本轮品牌名（API 模式）", value=brand, key="api_brand")
-    api_aliases = st.text_input("品牌别名（逗号分隔）", key="api_aliases")
-    api_n = st.number_input("问句条数", min_value=1, max_value=30, value=5, key="api_n")
-    api_date = st.text_input("日期标识", value=datetime.now().strftime("%Y%m%d"), key="api_date")
+    st.write(f"当前状态：{'已接入 API（第三个 Tab 显示「爬虫自检」）' if API_CONNECTED else '未接入 API（第三个 Tab 显示「搜索」）'}")
 
-    if st.button("从手动 Tab 复制问句"):
-        for i in range(1, int(api_n) + 1):
-            st.session_state[f"api_text_{i}"] = st.session_state.get(f"text_{i}", "")
-        st.rerun()
-
-    api_queries: list[tuple[str, str]] = []
-    for i in range(1, int(api_n) + 1):
-        c1, c2 = st.columns([3, 1])
-        text = c1.text_area(f"q{i:03d} 问句", key=f"api_text_{i}", height=60)
-        intent = c2.selectbox(f"q{i:03d} 意图", INTENTS, key=f"api_intent_{i}")
-        api_queries.append((text.strip(), intent))
-
-    api_result_path: Path | None = None
-    api_log_path: Path | None = None
-
-    if st.button("初始化 API run"):
-        if not api_brand.strip():
-            st.error("请先填本轮品牌名。")
-        else:
-            RUN_DIR.mkdir(parents=True, exist_ok=True)
-            api_result_path = RUN_DIR / f"probe-results-api-{api_date}.yaml"
-            api_log_path = RUN_DIR / f"probe-log-api-{api_date}.jsonl"
-            rc, out, err = run_probe(
-                [
-                    "init",
-                    str(api_result_path),
-                    "--brand", api_brand.strip(),
-                    "--llm", "DeepSeek-API",
-                    "--total", str(int(api_n)),
-                    "--probed-at", datetime.now().isoformat(timespec="seconds"),
-                    "--probed-by", "Streamlit UI（OpenAI-compatible API）",
-                    "--overwrite",
-                ]
-            )
-            if rc == 0:
-                st.session_state["api_result_path"] = str(api_result_path)
-                st.session_state["api_log_path"] = str(api_log_path)
-                st.success(f"已创建 {api_result_path.name}")
+# ---------------------------------------------------------------- Tab 3 API 自动跑
+with api_run_tab:
+    st.warning("API 模式没有网页端搜索面板和引用源，citations 为空；结果单独落盘，不能当网页端 GEO 报告。")
+    if not API_CONNECTED:
+        st.info("请先在「API 设置」Tab 填 API Key。")
+    else:
+        st.caption(f"品牌与问句数取自侧边栏全局配置：{brand or '（未填品牌）'} · {n_queries} 条。")
+        for i in range(1, int(n_queries) + 1):
+            c1, c2 = st.columns([3, 1])
+            c1.text_area(f"q{i:03d} 问句", key=f"api_text_{i}", height=60)
+            c2.selectbox(f"q{i:03d} 意图", INTENTS, key=f"api_intent_{i}")
+        api_result_path: Path | None = None
+        api_log_path: Path | None = None
+        if st.button("初始化 API run"):
+            if not brand.strip():
+                st.error("请先在侧边栏填品牌名。")
             else:
-                st.error(err.strip() or out.strip())
-
-    if st.session_state.get("api_result_path"):
-        api_result_path = Path(st.session_state["api_result_path"])
-        api_log_path = Path(st.session_state["api_log_path"])
-        st.caption(f"当前 API 结果文件：{api_result_path.name}")
-
-    if st.button("拉取全部回答（预览，不落盘）", type="primary"):
-        if not api_key.strip():
-            st.error("请先填 API Key。")
-        elif not all(t for t, _ in api_queries):
-            st.error("请先把所有问句填完整。")
-        else:
-            progress = st.progress(0)
-            fetched: list[dict] = []
-            for idx, (text, intent) in enumerate(api_queries, start=1):
-                try:
-                    answer, usage = call_chat_api(
-                        base_url, api_key.strip(), model.strip(), text, int(timeout)
-                    )
-                    fetched.append({"text": text, "intent": intent, "answer": answer, "usage": usage})
-                except urllib.error.HTTPError as e:
-                    detail = e.read().decode("utf-8", errors="replace")[:200]
-                    fetched.append({"text": text, "intent": intent, "answer": "", "error": f"HTTP {e.code}: {detail}"})
-                except Exception as e:
-                    fetched.append({"text": text, "intent": intent, "answer": "", "error": f"{type(e).__name__}: {e}"})
-                progress.progress(idx / len(api_queries))
-            st.session_state["api_fetched"] = fetched
-            st.success(f"拉取完成：成功 {sum(1 for x in fetched if x['answer'])} / {len(fetched)}")
-
-    fetched = st.session_state.get("api_fetched", [])
-    if fetched:
-        st.subheader("回答预览（API 模式机械摘要，需人工复核）")
-        terms = [api_brand.strip()] + [a.strip() for a in api_aliases.split(",") if a.strip()]
-        for idx, item in enumerate(fetched, start=1):
-            qid = f"q{idx:03d}"
-            with st.expander(f"{qid} · {item['intent']}", expanded=(idx == 1)):
-                if item.get("error"):
-                    st.error(item["error"])
+                RUN_DIR.mkdir(parents=True, exist_ok=True)
+                api_result_path = RUN_DIR / f"probe-results-api-{date_tag}.yaml"
+                api_log_path = RUN_DIR / f"probe-log-api-{date_tag}.jsonl"
+                rc, out, err = run_probe([
+                    "init", str(api_result_path), "--brand", brand.strip(), "--llm", "DeepSeek-API",
+                    "--total", str(int(n_queries)), "--probed-at", datetime.now().isoformat(timespec="seconds"),
+                    "--probed-by", "Streamlit UI（OpenAI-compatible API）", "--overwrite",
+                ])
+                if rc == 0:
+                    st.session_state["api_result_path"] = str(api_result_path)
+                    st.session_state["api_log_path"] = str(api_log_path)
+                    st.success(f"已创建 {api_result_path.name}")
                 else:
-                    st.session_state[f"api_answer_edit_{idx}"] = item["answer"]
-                    edited = st.text_area(
-                        f"{qid} API 回答（可编辑后落盘）",
-                        key=f"api_answer_edit_{idx}",
-                        height=160,
-                    )
-                    summary = auto_summary(edited, terms)
-                    st.write(
-                        f"字面提及={summary['mentions']} · 情感推断={summary['sentiment']} · "
-                        f"推荐推断={summary['recommended']}"
-                    )
-                    st.caption(f"gist: {summary['gist']}")
-
-        if st.button("确认并落盘全部", type="primary"):
-            if not api_result_path or not api_result_path.exists():
-                st.error("请先点击“初始化 API run”。")
+                    st.error(err.strip() or out.strip())
+        if st.session_state.get("api_result_path"):
+            api_result_path = Path(st.session_state["api_result_path"])
+            api_log_path = Path(st.session_state["api_log_path"])
+            st.caption(f"当前 API 结果文件：{api_result_path.name}")
+        if st.button("从手动 Tab 复制问句"):
+            for i in range(1, int(n_queries) + 1):
+                st.session_state[f"api_text_{i}"] = st.session_state.get(f"text_{i}", "")
+            st.rerun()
+        if st.button("拉取全部回答（预览，不落盘）", type="primary"):
+            queries = [(st.session_state.get(f"api_text_{i}", "").strip(), st.session_state.get(f"api_intent_{i}", "其他")) for i in range(1, int(n_queries) + 1)]
+            if not all(t for t, _ in queries):
+                st.error("请先把所有问句填完整。")
             else:
-                ok = 0
-                fail = 0
-                tmp = tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", suffix=".txt", delete=False
-                )
-                tmp.close()
-                for idx, item in enumerate(fetched, start=1):
-                    qid = f"q{idx:03d}"
-                    answer = st.session_state.get(f"api_answer_edit_{idx}", item["answer"])
-                    if not answer.strip():
-                        fail += 1
-                        continue
-                    summary = auto_summary(answer, terms)
-                    block = build_block(
-                        qid=qid,
-                        intent=item["intent"],
-                        text=item["text"],
-                        answer_chars=len(answer),
-                        gist=summary["gist"],
-                        brand=api_brand.strip(),
-                        mentions=summary["mentions"],
-                        sentiment=summary["sentiment"],
-                        rank=0,
-                        recommended=summary["recommended"],
-                        evidence=summary["evidence"],
-                        other_brands=[],
-                        notes=API_NOTES,
-                    )
-                    rc, out, err = run_probe(
-                        ["append", str(api_result_path), "--citations-from", tmp.name],
-                        input_text=block,
-                    )
-                    if rc != 0:
-                        fail += 1
-                        st.error(f"{qid} 落盘失败：{err.strip() or out.strip()}")
-                        continue
-                    run_probe(
-                        [
-                            "log",
-                            str(api_log_path),
-                            "--qid", qid,
-                            "--intent", item["intent"],
-                            "--llm", "API",
-                            "--recipe", "api",
-                            "--panel-opened", "false",
-                            "--urls-found", "0",
-                            "--domains-unique", "0",
-                        ]
-                    )
-                    ok += 1
-                Path(tmp.name).unlink(missing_ok=True)
-                st.success(f"API 模式落盘完成：成功 {ok} / 失败 {fail}")
-                st.caption("API 模式没有网页引用源，请不要用本文件做网页端 GEO 报告。")
+                progress = st.progress(0)
+                fetched: list[dict] = []
+                for idx, (text, intent) in enumerate(queries, start=1):
+                    try:
+                        answer, usage = call_chat_api(
+                            st.session_state["api_base_url"], st.session_state["api_key"].strip(),
+                            st.session_state["api_model"], text, int(st.session_state["api_timeout"]),
+                        )
+                        fetched.append({"text": text, "intent": intent, "answer": answer, "usage": usage})
+                    except urllib.error.HTTPError as e:
+                        fetched.append({"text": text, "intent": intent, "answer": "", "error": f"HTTP {e.code}"})
+                    except Exception as e:
+                        fetched.append({"text": text, "intent": intent, "answer": "", "error": f"{type(e).__name__}: {e}"})
+                    progress.progress(idx / len(queries))
+                st.session_state["api_fetched"] = fetched
+                st.success(f"拉取完成：成功 {sum(1 for x in fetched if x['answer'])} / {len(fetched)}")
+        fetched = st.session_state.get("api_fetched", [])
+        if fetched:
+            st.subheader("回答预览（机械摘要，需人工复核）")
+            terms = [brand.strip()] + [a.strip() for a in aliases.split(",") if a.strip()]
+            for idx, item in enumerate(fetched, start=1):
+                qid = f"q{idx:03d}"
+                with st.expander(f"{qid} · {item['intent']}", expanded=(idx == 1)):
+                    if item.get("error"):
+                        st.error(item["error"])
+                    else:
+                        st.session_state[f"api_answer_edit_{idx}"] = item["answer"]
+                        edited = st.text_area(f"{qid} API 回答（可编辑后落盘）", key=f"api_answer_edit_{idx}", height=160)
+                        summary = auto_summary(edited, terms)
+                        st.write(f"提及={summary['mentions']} · 情感={summary['sentiment']} · 推荐={summary['recommended']}")
+            if st.button("确认并落盘全部", type="primary"):
+                if not api_result_path or not api_result_path.exists():
+                    st.error("请先点击「初始化 API run」。")
+                else:
+                    ok = fail = 0
+                    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False)
+                    tmp.close()
+                    for idx, item in enumerate(fetched, start=1):
+                        qid = f"q{idx:03d}"
+                        answer = st.session_state.get(f"api_answer_edit_{idx}", item["answer"])
+                        if not answer.strip():
+                            fail += 1
+                            continue
+                        summary = auto_summary(answer, terms)
+                        block = build_block(
+                            qid=qid, intent=item["intent"], text=item["text"], answer_chars=len(answer),
+                            gist=summary["gist"], brand=brand.strip(), mentions=summary["mentions"],
+                            sentiment=summary["sentiment"], rank=0, recommended=summary["recommended"],
+                            evidence=summary["evidence"], other_brands=[], notes=API_NOTES,
+                        )
+                        rc, out, err = run_probe(["append", str(api_result_path), "--citations-from", tmp.name], input_text=block)
+                        if rc != 0:
+                            fail += 1
+                            st.error(f"{qid} 落盘失败：{err.strip() or out.strip()}")
+                            continue
+                        run_probe([
+                            "log", str(api_log_path), "--qid", qid, "--intent", item["intent"],
+                            "--llm", "API", "--recipe", "api", "--panel-opened", "false",
+                            "--urls-found", "0", "--domains-unique", "0",
+                        ])
+                        ok += 1
+                    Path(tmp.name).unlink(missing_ok=True)
+                    st.success(f"API 模式落盘完成：成功 {ok} / 失败 {fail}")
+            if api_result_path and api_result_path.exists():
+                st.download_button("下载 API 模式结果 YAML", data=api_result_path.read_text(encoding="utf-8"),
+                                   file_name=api_result_path.name, mime="text/yaml")
 
-        if api_result_path and api_result_path.exists():
-            st.download_button(
-                "下载 API 模式结果 YAML",
-                data=api_result_path.read_text(encoding="utf-8"),
-                file_name=api_result_path.name,
-                mime="text/yaml",
-            )
-            st.code(api_result_path.read_text(encoding="utf-8"), language="yaml")
-
-# ---------------------------------------------------------------- 搜索 / 爬虫自检
+# ---------------------------------------------------------------- Tab 4 搜索 / 爬虫自检
 with crawler_tab:
     if API_CONNECTED:
         st.caption("已接入 API：本页为「爬虫自检」，后台自动抓取 + AI 质检对比。")
     else:
-        st.info("未接入 API：本页为「搜索」，后台自动抓取 Bing 收录结果；填入 API Key 后自动升级为「爬虫自检」。")
-    st.caption(
-        "数据来源是 Bing 公开搜索结果页，属于收录查询（SEO 口径），"
-        "不是 LLM 回答，也不等于网页端 GEO。结果单独落盘并标注。"
-    )
-
-    st.header("1. 后台抓取设置（保存后开应用自动抓一次）")
-    c1, c2, c3 = st.columns([2, 2, 1])
-    crawler_brand = c1.text_input("品牌名", key="crawler_brand")
-    crawler_query = c2.text_input("搜索词（留空=品牌名）", key="crawler_query")
-    crawler_count = c3.number_input("结果条数", min_value=5, max_value=20, value=10, key="crawler_count")
-    c4, c5, c6 = st.columns([2, 1, 1])
-    crawler_aliases = c4.text_input("品牌别名（逗号分隔）", key="crawler_aliases")
-    crawler_date = c5.text_input("日期标识", value=datetime.now().strftime("%Y%m%d"), key="crawler_date")
-    crawler_timeout = c6.number_input("超时（秒）", min_value=10, max_value=60, value=20, key="crawler_timeout")
-
-    col_start, col_refresh = st.columns([1, 1])
-    with col_start:
-        if st.button("保存配置并后台重抓", type="primary", key="crawl_start"):
-            cb = crawler_brand.strip()
-            cq = crawler_query.strip() or cb
-            if not cb:
-                st.error("请填品牌名。")
-            else:
-                save_json(CRAWL_CONFIG, {
-                    "brand": cb, "query": cq, "count": int(crawler_count),
-                    "timeout": int(crawler_timeout), "aliases": crawler_aliases.strip(),
-                })
-                start_background_crawl(cb, cq, int(crawler_count), int(crawler_timeout), crawler_aliases.strip())
-                st.session_state["_bg_crawl_started"] = True
-                st.success("后台线程已启动，正在抓取；点「刷新结果」查看。")
-    with col_refresh:
-        if st.button("刷新结果", key="crawl_refresh"):
-            st.rerun()
-    st.caption("抓取在 daemon 线程里跑，不阻塞界面；应用启动时会按保存的配置自动重抓一次。请控制频率，遵守 robots.txt。")
+        st.info("未接入 API：本页为「搜索」，后台自动抓取 Bing 收录结果；在「API 设置」填 Key 后自动升级为「爬虫自检」。")
+    st.caption("数据在独立后台线程抓取，应用启动即自动跑一次；主线程只读缓存，不阻塞界面。")
 
     cache = load_json(CRAWL_CACHE, {})
     items = cache.get("items", [])
-    cb = str(cache.get("brand", crawler_brand)).strip()
+    cb = str(cache.get("brand", brand)).strip() or brand.strip()
     cq = str(cache.get("query", "")).strip() or cb
-    aliases_saved = str(cache.get("aliases", crawler_aliases)).strip()
+    aliases_saved = str(cache.get("aliases", aliases)).strip()
     terms = [t for t in [cb] + [a.strip() for a in aliases_saved.split(",") if a.strip()] if t]
 
-    st.subheader("2. 后台抓取结果")
+    st.subheader("1. 后台抓取结果")
     st.caption(f"缓存时间：{cache.get('ts', '尚未抓取')} · 状态：{cache.get('status', '等待后台线程')}")
     if cache.get("status", "").startswith("error"):
         st.error(cache["status"])
     elif not items:
-        st.info("后台线程还没写入结果；填品牌名点「保存配置并后台重抓」，然后刷新。")
+        st.info("后台线程还没写入结果；在侧边栏填品牌名即可自动抓取。")
     else:
-        rows: list[dict] = []
+        rows = []
         for it in items:
             blob = f"{it['title']} {it['snippet']} {it['url']}"
             hits = sum(blob.count(t) for t in terms if t)
-            rows.append({
-                "排名": it["rank"], "标题": it["title"][:60],
-                "域名": it["domain"], "品牌命中": hits,
-            })
+            rows.append({"排名": it["rank"], "标题": it["title"][:60], "域名": it["domain"], "品牌命中": hits})
         st.dataframe(rows, width="stretch", hide_index=True)
         hit_count = sum(1 for r in rows if r["品牌命中"] > 0)
         domain_count = len({it["domain"] for it in items if it["domain"]})
@@ -853,27 +669,20 @@ with crawler_tab:
         st.caption(f"共 {len(items)} 条 · 品牌命中 {hit_count} 条 · 独立域名 {domain_count} 个")
         st.json(crawl_result)
 
-        # 有 API 时：对比 AI 结论与爬虫结论，写 quality_check
         if API_CONNECTED:
-            st.subheader("3. AI 质检对比（有 API 时启用）")
-            st.caption("把 AI 结论贴进来，与上面的爬虫结论对比；接近写「通过质检」，不一致写「结论不一致，自行甄别」。")
+            st.subheader("2. AI 质检对比")
+            st.caption("把 AI 结论贴进来，与爬虫结论对比；接近写「通过质检」，不一致写「结论不一致，自行甄别」。")
             ai_text = st.text_area("AI 结论（可贴 API/手动模式的 gist 或摘要）", key="qc_ai_text", height=90)
             if st.button("运行质检对比", type="primary", key="qc_run"):
-                if not ai_text.strip() or not items:
-                    st.error("需要 AI 结论文本和爬虫结果都就绪。")
+                if not ai_text.strip():
+                    st.error("请填写 AI 结论。")
                 else:
-                    ai_conclusion = {
-                        "brand": api_brand.strip() if st.session_state.get("api_brand") else cb,
-                        "gist": ai_text.strip(),
-                        "source": "用户粘贴的 AI 结论",
-                    }
+                    ai_conclusion = {"brand": brand.strip() or cb, "gist": ai_text.strip(), "source": "用户粘贴的 AI 结论"}
                     with st.spinner("调用 API 对比中..."):
                         qc = quality_check_via_api(
-                            ai_conclusion, crawl_result,
-                            st.session_state.get("api_base_url", "https://api.deepseek.com"),
-                            st.session_state.get("api_key", ""),
-                            st.session_state.get("api_model", "deepseek-chat"),
-                            int(st.session_state.get("api_timeout", 60)),
+                            ai_conclusion, crawl_result, st.session_state["api_base_url"],
+                            st.session_state["api_key"], st.session_state["api_model"],
+                            int(st.session_state["api_timeout"]),
                         )
                     st.session_state["last_qc"] = qc
                     if qc["verdict"] == "通过质检":
@@ -881,16 +690,12 @@ with crawler_tab:
                     else:
                         st.warning(f"结论不一致，自行甄别 · {qc['reason']}")
                     st.json(qc)
-            qc = st.session_state.get("last_qc")
-            if qc:
-                st.caption("质检结论会写入落盘文件的 quality_check 字段。")
 
         if st.button("确认落盘到 probe 结果", type="primary", key="crawl_persist"):
-            date_tag = crawler_date or datetime.now().strftime("%Y%m%d")
-            result_path = RUN_DIR / f"probe-results-crawler-{date_tag}.yaml"
-            log_path = RUN_DIR / f"probe-log-crawler-{date_tag}.jsonl"
+            result_path_r = RUN_DIR / f"probe-results-crawler-{date_tag}.yaml"
+            log_path_r = RUN_DIR / f"probe-log-crawler-{date_tag}.jsonl"
             rc, out, err = run_probe([
-                "init", str(result_path), "--brand", cb, "--llm", "Bing-Crawler",
+                "init", str(result_path_r), "--brand", cb, "--llm", "Bing-Crawler",
                 "--total", str(len(items)), "--probed-at", datetime.now().isoformat(timespec="seconds"),
                 "--probed-by", "Streamlit UI（Bing 搜索收录）", "--overwrite",
             ])
@@ -910,35 +715,25 @@ with crawler_tab:
                     gist = f"第 {it['rank']} 条：{it['title']}。{it['snippet'][:80]}".strip()[:120]
                     evidence = [f"{it['title']} — {it['snippet']}"] if hits else []
                     block = build_block(
-                        qid=qid, intent="搜索收录", text=cq,
-                        answer_chars=len(it["title"]) + len(it["snippet"]),
-                        gist=gist, brand=cb, mentions=hits, sentiment="null",
-                        rank=it["rank"], recommended="null", evidence=evidence,
-                        other_brands=[], notes=CRAWLER_NOTES, quality_check=qc,
+                        qid=qid, intent="搜索收录", text=cq, answer_chars=len(it["title"]) + len(it["snippet"]),
+                        gist=gist, brand=cb, mentions=hits, sentiment="null", rank=it["rank"],
+                        recommended="null", evidence=evidence, other_brands=[], notes=CRAWLER_NOTES,
+                        quality_check=qc,
                     )
-                    rc, out, err = run_probe(
-                        ["append", str(result_path), "--citations-from", tmp.name], input_text=block,
-                    )
+                    rc, out, err = run_probe(["append", str(result_path_r), "--citations-from", tmp.name], input_text=block)
                     if rc != 0:
                         st.error(f"{qid} 落盘失败：{err.strip() or out.strip()}")
                         continue
                     run_probe([
-                        "log", str(log_path), "--qid", qid, "--intent", "搜索收录",
-                        "--llm", "crawler", "--recipe", "crawler",
-                        "--panel-opened", "true", "--urls-found", "1", "--domains-unique", "1",
+                        "log", str(log_path_r), "--qid", qid, "--intent", "搜索收录", "--llm", "crawler",
+                        "--recipe", "crawler", "--panel-opened", "true", "--urls-found", "1", "--domains-unique", "1",
                     ])
                     ok += 1
                 Path(tmp.name).unlink(missing_ok=True)
-                st.session_state["crawler_result_path"] = str(result_path)
-                st.success(f"落盘完成：{ok}/{len(items)} 条；URL {len(urls)} 条 / 域名 {domain_count} 个；质检={qc['verdict'] if qc else '未启用'}")
-
-    if st.session_state.get("crawler_result_path"):
-        crawler_result = Path(st.session_state["crawler_result_path"])
-        st.header("4. 导出结果")
-        st.download_button(
-            "下载搜索结果 YAML",
-            data=crawler_result.read_text(encoding="utf-8"),
-            file_name=crawler_result.name,
-            mime="text/yaml",
-        )
-        st.code(crawler_result.read_text(encoding="utf-8"), language="yaml")
+                st.session_state["crawler_result_path"] = str(result_path_r)
+                st.success(f"落盘完成：{ok}/{len(items)} 条；质检={qc['verdict'] if qc else '未启用'}")
+        if st.session_state.get("crawler_result_path"):
+            crawler_result = Path(st.session_state["crawler_result_path"])
+            st.header("3. 导出结果")
+            st.download_button("下载搜索结果 YAML", data=crawler_result.read_text(encoding="utf-8"),
+                               file_name=crawler_result.name, mime="text/yaml")
