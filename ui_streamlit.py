@@ -345,9 +345,9 @@ active_name = st.session_state.get("active_ai", "")
 active = next((p for p in configured if p["name"] == active_name), configured[0] if configured else None)
 API_CONNECTED = active is not None
 
-api_tab, probe_tab = st.tabs(["API 设置", "探测（搜索 / 自检）"])
+probe_tab, api_tab = st.tabs(["探测（搜索 / 自检）", "API 设置"])
 
-# ---------------------------------------------------------------- Tab 1 API 设置
+# ---------------------------------------------------------------- Tab 2 API 设置
 with api_tab:
     st.header("API 设置（支持多个 AI）")
     st.caption("配置只存在当前会话内存，不写文件、不进 git。可以在这里登记多个 AI，探测页切换使用。")
@@ -381,7 +381,7 @@ with api_tab:
     else:
         st.info("至少填一个 AI 的 API Key，探测页才会出现自检模式。")
 
-# ---------------------------------------------------------------- Tab 2 探测
+# ---------------------------------------------------------------- Tab 1 探测
 with probe_tab:
     if API_CONNECTED:
         st.success(f"自检模式：当前 AI = **{active['name']}**（{active['model']}）。爬虫结果与 AI 回答同屏，落盘时自动质检。")
