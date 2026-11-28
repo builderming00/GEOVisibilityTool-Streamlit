@@ -115,6 +115,31 @@ def api_endpoint(base_url: str) -> str:
     return base + "/chat/completions"
 
 
+def classify_api_error(exc: Exception) -> tuple[str, str]:
+    """把 API 异常归类成 (短标记, 界面文案)。欠费/鉴权单独识别，不冒充结论。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(exc.code)
+        raw = ""
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")[:200]
+        except Exception:
+            pass
+        if code in (401, 403):
+            return "auth", f"API 鉴权失败（HTTP {code}）：Key 无效或已过期。{raw}"
+        if code == 402:
+            return "billing", f"API 欠费（HTTP 402）：账户余额不足。{raw}"
+        if code == 429:
+            return "rate", f"API 限流（HTTP 429）：请求过于频繁或额度用尽。{raw}"
+        if 400 <= code < 500:
+            return "request", f"API 请求错误（HTTP {code}）：{raw}"
+        return "server", f"API 服务错误（HTTP {code}）：{raw}"
+    if isinstance(exc, urllib.error.URLError):
+        return "network", f"网络连接失败：{getattr(exc, 'reason', exc)}"
+    if isinstance(exc, TimeoutError):
+        return "timeout", "请求超时：请增大超时秒数或稍后重试。"
+    return "unknown", f"{type(exc).__name__}: {exc}"
+
+
 def call_chat_api(base_url: str, api_key: str, model: str, prompt: str, timeout: int) -> tuple[str, dict]:
     """OpenAI-compatible chat completions，仅 stdlib。"""
     endpoint = api_endpoint(base_url)
@@ -287,8 +312,14 @@ def quality_check_via_api(ai_conclusion: dict, crawler_conclusion: dict,
         reply, _ = call_chat_api(base_url, api_key, model, prompt, timeout)
         match = re.search(r"\{[\s\S]*\}", reply)
         parsed = json.loads(match.group(0)) if match else {}
-    except Exception:
-        parsed = {}
+    except Exception as e:
+        tag, msg = classify_api_error(e)
+        return {
+            "verdict": "质检未完成：API 不可用",
+            "ai_conclusion": ai_conclusion,
+            "crawler_conclusion": crawler_conclusion,
+            "reason": f"质检调用失败（{tag}），未做一致性判定：{msg}",
+        }
     verdict = parsed.get("verdict", "")
     if verdict not in ("通过质检", "结论不一致，自行甄别"):
         verdict = "结论不一致，自行甄别"
@@ -407,10 +438,9 @@ with api_tab:
                     "请只回复 OK 两个字母。", active["timeout"],
                 )
                 st.success(f"连接成功：{reply[:80]}（usage={usage}）")
-            except urllib.error.HTTPError as e:
-                st.error(f"HTTP {e.code}: {e.read().decode('utf-8', errors='replace')[:300]}")
             except Exception as e:
-                st.error(f"连接失败：{type(e).__name__}: {e}")
+                tag, msg = classify_api_error(e)
+                st.error(f"连接失败 · {msg}")
     else:
         st.info("至少填一个 AI 的 API Key，探测页才会出现自检模式。")
 
@@ -534,13 +564,25 @@ with probe_tab:
                             active["base_url"], active["api_key"], active["model"], text, active["timeout"],
                         )
                         fetched.append({"text": text, "intent": intent, "answer": answer, "usage": usage})
-                    except urllib.error.HTTPError as e:
-                        fetched.append({"text": text, "intent": intent, "answer": "", "error": f"HTTP {e.code}"})
                     except Exception as e:
-                        fetched.append({"text": text, "intent": intent, "answer": "", "error": f"{type(e).__name__}: {e}"})
+                        _tag, msg = classify_api_error(e)
+                        fetched.append({"text": text, "intent": intent, "answer": "", "error": msg, "error_tag": _tag})
                     progress.progress(idx / len(queries))
                 st.session_state["api_fetched"] = fetched
-                st.success(f"拉取完成：成功 {sum(1 for x in fetched if x['answer'])} / {len(fetched)}")
+                ok_n = sum(1 for x in fetched if x["answer"])
+                if ok_n == 0:
+                    # 全失败：绝不用绿色成功提示，明确报出失败原因
+                    tags = {x.get("error_tag") for x in fetched if x.get("error_tag")}
+                    if tags == {"billing"}:
+                        st.error("API 欠费：全部问句拉取失败，账户余额不足，请先充值。")
+                    elif tags and tags <= {"auth", "billing", "rate"}:
+                        st.error(f"API 不可用（{', '.join(sorted(tags))}）：全部问句拉取失败，请到「API 设置」检查 Key 与账户状态。")
+                    else:
+                        st.error(f"拉取失败：0 / {len(fetched)} 成功。请检查下方每条错误原因。")
+                elif ok_n < len(fetched):
+                    st.warning(f"部分成功：{ok_n} / {len(fetched)}；失败 {len(fetched) - ok_n} 条，见下方预览。")
+                else:
+                    st.success(f"拉取完成：成功 {ok_n} / {len(fetched)}")
 
         fetched = st.session_state.get("api_fetched", [])
         terms = [brand.strip()] + [a.strip() for a in aliases.split(",") if a.strip()]
@@ -619,6 +661,8 @@ with probe_tab:
             st.subheader("质检判定")
             if qc["verdict"] == "通过质检":
                 st.success(f"通过质检 · {qc['reason']}")
+            elif qc["verdict"] == "质检未完成：API 不可用":
+                st.error(f"质检未完成：API 不可用 · {qc['reason']}")
             else:
                 st.warning(f"结论不一致，自行甄别 · {qc['reason']}")
             st.json(qc)
