@@ -1,3 +1,17 @@
+# GEO Local Probe · v2（单文件版）
+
+`GEO.py` 是纯 Python 标准库实现的单文件 Web 应用：自带 HTTP 服务 + 前端界面，SSE 实时推送探测进度，统计品牌提及 / 首句位置 / 引用来源，支持 CSV / XLSX 导出与 API 错误分类。无第三方依赖。
+
+## 部署（拿到公网网址）
+
+```bash
+python GEO.py                 # 本地：127.0.0.1:8000，自动打开浏览器
+PORT=8000 python GEO.py       # Render / Railway / Zeabur 等平台（自动注入 PORT）
+```
+
+健康检查：`GET /healthz`。API Key 只在浏览器端填写与传输，不落盘、不进仓库。
+
+---
 # GEOVisibilityTool · Probe Streamlit UI
 
 把 GEO 探测的机械步骤封装成 Streamlit 界面。
